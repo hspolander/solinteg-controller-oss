@@ -2,8 +2,8 @@
 # Root-owned, read-only wrapper for routine telemetry health checks. Installed at
 # /usr/local/bin/solinteg-telemetry-ro (see deploy/solinteg-telemetry-ro.sudoers) so your own
 # login user can run passwordless `sudo solinteg-telemetry-ro ...` for routine health checks
-# without a general NOPASSWD sudo grant. Runs as root for `logs` and `heartbeat`; the `sql`
-# subcommand drops to the solinteg user before starting sqlite3 (see the comment there).
+# without a general NOPASSWD sudo grant. Runs as root for `logs`; `sql` and `heartbeat` drop to
+# the solinteg user first (see the comments there).
 #
 # Every subcommand is a fixed, validated shape — no arbitrary SQL, no arbitrary journalctl
 # unit/args — because the sudoers rule that invokes this only restricts WHICH PROGRAM runs
@@ -86,7 +86,10 @@ case "$1" in
     ;;
   heartbeat)
     [ $# -eq 1 ] || usage
-    exec cat "$HEARTBEAT"
+    # As solinteg, not root: /opt/solinteg is solinteg-owned, so the heartbeat path can be
+    # swapped for a symlink to /etc/shadow, and a root `cat` made this a passwordless read of
+    # any file on the box.
+    exec runuser -u solinteg -- cat "$HEARTBEAT"
     ;;
   *)
     usage

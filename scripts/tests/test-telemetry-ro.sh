@@ -34,6 +34,13 @@ exit 0
 EOF
   chmod +x "$T/stub/$cmd"
 done
+# runuser also RUNS a cat, so heartbeat's content still comes back through it.
+cat > "$T/stub/runuser" <<'STUB'
+#!/usr/bin/env bash
+echo "runuser $*"
+[ "$4" = cat ] && exec cat "$5"
+exit 0
+STUB
 
 SUT="$T/ro.sh"
 sed -e "s#^DB=.*#DB=$DB#" \
@@ -132,6 +139,9 @@ check "column edited_at accepted"        0 "$(run sql 'SELECT edited_at FROM x')
 echo "--- heartbeat ---"
 check "heartbeat reads the file"         0 "$(run heartbeat)"
 check "heartbeat content returned"       yes "$(outHas '"ok":true')"
+# /opt/solinteg is solinteg-owned, so a root cat of a swapped-in symlink was a passwordless
+# read of any file on the box.
+check "heartbeat reads as solinteg"      yes "$(outHas '^runuser -u solinteg -- cat ')"
 # No `armed` subcommand in this wrapper — reading SOLINTEG_CONTROL_ARMED is documented as a
 # direct `sudo grep` in CLAUDE.md instead, so there is nothing here to test for it.
 check "armed is not a subcommand"        2 "$(run armed)"
