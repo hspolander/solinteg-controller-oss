@@ -1,8 +1,10 @@
 import { stockholmDateOf } from '@/lib/economics';
 import AutoRefresh from '@/app/components/AutoRefresh';
+import LiveStatusLine from '@/app/components/LiveStatusLine';
 
-export default function AppShell({ children }: { children: React.ReactNode }) {
-  const today = stockholmDateOf(new Date().toISOString());
+/** renderedAt: when this server render ran (ISO) — the header shows it and turns amber once it is old. */
+export default function AppShell({ children, renderedAt }: { children: React.ReactNode; renderedAt: string }) {
+  const today = stockholmDateOf(renderedAt);
 
   return (
     <div
@@ -10,7 +12,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
       style={{ fontFamily: 'var(--font-body)' }}
     >
       {/* Keeps the server props (chart/plan/SoC overlay) from freezing at load time —
-          the "Live" header below is only honest because of this. */}
+          the header below shows when that last succeeded (lib/live-status.ts). */}
       <AutoRefresh />
       {/* Slimmed header (title text dropped) — just a small house-icon mark next to the
           live-status line, no more two-line title/subtitle stack. */}
@@ -26,13 +28,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
               <rect x="42" y="60" width="16" height="28" rx="3" fill="var(--node-bg)" />
             </svg>
           </div>
-          <div className="flex items-center gap-2 text-xs font-medium" style={{ color: 'var(--text-muted)' }}>
-            <span className="relative h-[7px] w-[7px]">
-              <span className="absolute inset-0 rounded-full" style={{ background: 'var(--live-dot)' }} />
-              <span className="absolute inset-0 animate-live-pulse rounded-full" style={{ background: 'var(--live-dot)' }} />
-            </span>
-            Live · uppdaterad nyss · {today}
-          </div>
+          <LiveStatusLine renderedAt={renderedAt} today={today} />
         </div>
       </div>
 

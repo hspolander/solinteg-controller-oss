@@ -19,7 +19,7 @@ import { solarCalibrationByMonth } from '../consumption-data';
 // use the normal static import.
 vi.mock('next/cache', () => ({ cacheLife: vi.fn() }));
 
-import { fetchSolarForecast, fetchDailyMeanTemp } from '../forecast';
+import { fetchSolarForecast, fetchDailyMeanTemp, fetchCurrentHourGhiForecast } from '../forecast';
 
 function openMeteoHourlyResponse(hourlyTimes: string[], ghi: number[]) {
   return { hourly: { time: hourlyTimes, shortwave_radiation: ghi } };
@@ -132,6 +132,37 @@ describe('fetchSolarForecast — default minutely_15 blend (SOLAR_FORECAST_MODEL
     const result = await fresh.fetchSolarForecast();
     expect(Object.keys(result)).toEqual(['2026-01-15']);
     expect(result['2026-01-15'][slotIndex(0, 0)]).toBe(expectedKwhPerSlot(100, 1));
+  });
+});
+
+describe('fetchCurrentHourGhiForecast', () => {
+  it('picks the hour from the now it is given, honouring the label shift; null GHI is missing, not 0', async () => {
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      json: async () =>
+        openMeteoHourlyResponse(['2026-01-15T10:00', '2026-01-15T13:00', '2026-01-15T14:00'], [80, 222, null as unknown as number]),
+    } as Response);
+    // 09:30 Stockholm (CET) -> hour 9 -> label 10:00; 12:30 -> hour 12 -> label 13:00
+    await expect(fetchCurrentHourGhiForecast(new Date('2026-01-15T08:30:00Z'))).resolves.toBe(80);
+    await expect(fetchCurrentHourGhiForecast(new Date('2026-01-15T11:30:00Z'))).resolves.toBe(222);
+    await expect(fetchCurrentHourGhiForecast(new Date('2026-01-15T12:30:00Z'))).resolves.toBeNull();
+  });
+
+  it('averages the four 15-min intervals of the hour on the default blend', async () => {
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      // labels 12:15..13:00 describe 12:00-13:00
+      json: async () =>
+        openMeteoMinutely15Response(['2026-01-15T12:15', '2026-01-15T12:30', '2026-01-15T12:45', '2026-01-15T13:00', '2026-01-15T13:15'], [100, 200, 300, 400, 999]),
+    } as Response);
+    await expect(fetchCurrentHourGhiForecast(new Date('2026-01-15T11:30:00Z'))).resolves.toBe(250);
+  });
+
+  it('returns null (never throws) on a fetch failure or a non-ok response', async () => {
+    vi.mocked(fetch).mockRejectedValue(new Error('network down'));
+    await expect(fetchCurrentHourGhiForecast(new Date('2026-01-15T11:30:00Z'))).resolves.toBeNull();
+    vi.mocked(fetch).mockResolvedValue({ ok: false, status: 500 } as Response);
+    await expect(fetchCurrentHourGhiForecast(new Date('2026-01-15T11:30:00Z'))).resolves.toBeNull();
   });
 });
 

@@ -37,6 +37,39 @@ export interface OracleDaySummaryRow {
 }
 
 /**
+ * Per-month oracle sums for the Elhandel card's month tile. Only per-day DIFFERENCES are summed:
+ * each day's totals carry a continuation credit for D+1, so summing the totals themselves
+ * would count every boundary twice, while the differences (regret, achieved − self-use) are
+ * additive day by day. Every scored status counts (Henrik's call, 2026-11-01); unscorable days
+ * (NULL regret) are left out and show up as a lower `scoredDays`.
+ */
+export interface OracleMonthRow {
+  month: string; // "YYYY-MM"
+  scoredDays: number;
+  regretOre: number; // Σ oracle − achieved
+  selfUseDays: number; // days that also carry a self-use counterfactual
+  controlGainOre: number; // Σ achieved − self-use, over those days
+}
+
+export function readOracleMonths(): OracleMonthRow[] {
+  // Spread into plain objects: node:sqlite rows have a null prototype, which React refuses to
+  // pass from a server component to a client one (it took the whole dashboard down 2026-11-01).
+  return readOrFallback([] as OracleMonthRow[], (handle) =>
+    (handle
+      .prepare(
+        `SELECT substr(date, 1, 7) AS month,
+                COUNT(*) AS scoredDays,
+                SUM(regret_ore) AS regretOre,
+                COUNT(selfuse_total_ore) AS selfUseDays,
+                COALESCE(SUM(achieved_total_ore - selfuse_total_ore), 0) AS controlGainOre
+         FROM oracle_daily WHERE regret_ore IS NOT NULL
+         GROUP BY month ORDER BY month`,
+      )
+      .all() as unknown as OracleMonthRow[]).map((r) => ({ ...r })),
+  );
+}
+
+/**
  * The last `limit` scored days from oracle_daily, oldest first (most recent last) —
  * feeds the dashboard's Facit card. All statuses are returned (the card renders
  * non-'ok' days muted rather than hiding them); returns [] if the table doesn't
@@ -148,6 +181,39 @@ export function readOracleDates(sinceDate: string, beforeDate: string): Map<stri
   });
 }
 
+/** Scored days (non-NULL regret) still missing the self-use counterfactual — the rows scored
+ *  before it existed — with the achieved total each was stored with. */
+export function readOracleSelfUseGaps(): { date: string; achievedTotalOre: number }[] {
+  return readOrFallback([] as { date: string; achievedTotalOre: number }[], (handle) =>
+    handle
+      .prepare(
+        `SELECT date, achieved_total_ore AS achievedTotalOre FROM oracle_daily
+         WHERE regret_ore IS NOT NULL AND achieved_total_ore IS NOT NULL AND selfuse_total_ore IS NULL
+         ORDER BY date`,
+      )
+      .all() as unknown as { date: string; achievedTotalOre: number }[],
+  );
+}
+
+/** Fill ONLY the self-use columns of an existing row, and only while they are still NULL, so
+ *  this can never touch a row's scored figures or overwrite a full rescoring's own value. */
+export function updateOracleSelfUse(date: string, selfUseTotalOre: number, selfUseEndSocKwh: number): boolean {
+  const handle = getDb();
+  if (!handle) return false;
+  try {
+    const res = handle
+      .prepare(
+        `UPDATE oracle_daily SET selfuse_total_ore = ?, selfuse_end_soc_kwh = ?
+         WHERE date = ? AND selfuse_total_ore IS NULL`,
+      )
+      .run(selfUseTotalOre, selfUseEndSocKwh, date);
+    return Number(res.changes) === 1;
+  } catch (err) {
+    console.error('updateOracleSelfUse failed:', err);
+    return false;
+  }
+}
+
 /** Upsert one scored day. Returns false when telemetry is off or the write failed. */
 export function upsertOracleDaily(row: OracleDayRow): boolean {
   const handle = getDb();
@@ -162,8 +228,9 @@ export function upsertOracleDaily(row: OracleDayRow): boolean {
            achieved_continuation_ore, achieved_total_ore,
            oracle_day_cash_ore, oracle_day_wear_ore, oracle_total_ore,
            regret_ore, regret_intraday_ore, regret_carry_ore,
-           params_json, oracle_dispatch_json, diagnostics_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           params_json, oracle_dispatch_json, diagnostics_json,
+           selfuse_total_ore, selfuse_end_soc_kwh
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(date) DO UPDATE SET
            computed_at = excluded.computed_at,
            status = excluded.status,
@@ -185,7 +252,9 @@ export function upsertOracleDaily(row: OracleDayRow): boolean {
            regret_carry_ore = excluded.regret_carry_ore,
            params_json = excluded.params_json,
            oracle_dispatch_json = excluded.oracle_dispatch_json,
-           diagnostics_json = excluded.diagnostics_json`,
+           diagnostics_json = excluded.diagnostics_json,
+           selfuse_total_ore = excluded.selfuse_total_ore,
+           selfuse_end_soc_kwh = excluded.selfuse_end_soc_kwh`,
       )
       .run(
         row.date,
@@ -210,6 +279,8 @@ export function upsertOracleDaily(row: OracleDayRow): boolean {
         JSON.stringify(row.params),
         row.oracleDispatchD ? JSON.stringify(row.oracleDispatchD) : null,
         JSON.stringify(row.diagnostics),
+        row.selfUseTotalOre ?? null,
+        row.selfUseEndSocKwh ?? null,
       );
     return true;
   } catch (err) {

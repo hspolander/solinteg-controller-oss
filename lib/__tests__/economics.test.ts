@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { SKATT_OVERFÖRING } from '../constants';
+import { MEASURED_RT_EFF } from '../constants';
 import {
   computeDailyEconomics,
   mergeDailyEconomics,
@@ -135,6 +135,10 @@ describe('summarize', () => {
     expect(s.month.netKr).toBeCloseTo(0.5); // only July 1 is in July
     expect(s.allTime.soldKwh).toBeCloseTo(3.0); // June (2 h) + July (1 h)
     expect(s.allTime.netKr).toBeCloseTo(1.5);
+    expect(s.months.map((m) => m.month)).toEqual(['2026-06', '2026-07']); // chronological
+    expect(s.months[0].days).toBe(1);
+    expect(s.months[0].totals.soldKwh).toBeCloseTo(2.0); // June stays reachable after it ends
+    expect(s.months[1].totals.netKr).toBeCloseTo(s.month.netKr);
   });
 });
 
@@ -153,6 +157,49 @@ describe('time helpers', () => {
     const map = priceSlotsToMap([
       { startTime: '2026-07-01T13:00:00', price: 50, priceIncludingTaxAndSurcharge: 80 },
     ]);
-    expect(map.get('2026-07-01T13:00')).toEqual({ buy: 80 + SKATT_OVERFÖRING, sell: 50 });
+    expect(map.get('2026-07-01T13:00')).toEqual({ buy: 80 + 71, sell: 50 });
+  });
+
+  it("priceSlotsToMap prices each slot at its own date's skatt & överföring, so history is never repriced", () => {
+    // Review 3.3: the 71 öre used to be one constant added at read time, so changing it for
+    // 2027 would have re-costed every kWh ever imported. 2027: energiskatt 45.25 + Ellevio 27.20.
+    const map = priceSlotsToMap([
+      { startTime: '2026-12-31T23:45:00', price: 50, priceIncludingTaxAndSurcharge: 80 },
+      { startTime: '2027-01-01T00:00:00', price: 50, priceIncludingTaxAndSurcharge: 80 },
+    ]);
+    expect(map.get('2026-12-31T23:45')?.buy).toBe(80 + 71);
+    expect(map.get('2027-01-01T00:00')?.buy).toBeCloseTo(80 + 72.45, 6);
+  });
+});
+
+describe('computeDailyEconomics: energy-tax refund estimate', () => {
+  const row = (h: number, grid_w: number, battery_w: number, soc_pct: number): EconReading => ({
+    timestamp: new Date(Date.parse('2026-10-22T22:00:00Z') + h * 3_600_000).toISOString(),
+    grid_w,
+    battery_w,
+    soc_pct,
+  });
+
+  it('refunds grid-charged energy sold back, net of the measured loss, and keeps it out of netKr', () => {
+    // 1 h charging 5 kW from the grid, then 1 h selling 5 kW from the battery
+    const readings = [row(0, -5000, -5000, 60), row(1, 5000, 5000, 40), row(2, 0, 0, 20)];
+    const day = computeDailyEconomics(readings, flatPrice, OPTS).get('2026-10-23')!;
+    expect(day.refundKwh).toBeCloseTo(5 * MEASURED_RT_EFF);
+    expect(day.refundKr).toBeCloseTo(5 * MEASURED_RT_EFF * 0.36);
+    expect(day.netKr).toBeCloseTo(day.incomeKr - day.costKr);
+  });
+
+  it('earns nothing on solar-charged energy, or on a discharge that covers the house', () => {
+    // charging 5 kW while not importing (solar), then discharging 5 kW with no export
+    const readings = [row(0, 0, -5000, 20), row(1, 0, 5000, 40), row(2, 0, 0, 20)];
+    expect(computeDailyEconomics(readings, flatPrice, OPTS).get('2026-10-23')!.refundKwh).toBe(0);
+  });
+
+  it('carries the grid-origin pool across calls through refundPool', () => {
+    const pool = { kwh: 0 };
+    computeDailyEconomics([row(0, -5000, -5000, 60), row(1, 0, 0, 40)], flatPrice, { ...OPTS, refundPool: pool });
+    expect(pool.kwh).toBeCloseTo(5 * MEASURED_RT_EFF);
+    const day = computeDailyEconomics([row(1, 5000, 5000, 40), row(2, 0, 0, 20)], flatPrice, { ...OPTS, refundPool: pool });
+    expect(day.get('2026-10-23')!.refundKwh).toBeCloseTo(5 * MEASURED_RT_EFF);
   });
 });

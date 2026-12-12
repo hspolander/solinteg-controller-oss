@@ -73,9 +73,25 @@ export function getDb(): DatabaseSync | null {
         regret_carry_ore          REAL,
         params_json               TEXT NOT NULL,
         oracle_dispatch_json      TEXT,
-        diagnostics_json          TEXT
+        diagnostics_json          TEXT,
+        selfuse_total_ore         REAL,
+        selfuse_end_soc_kwh       REAL
       )
     `);
+    // Additive migration (2026-11-01): CREATE TABLE IF NOT EXISTS is a no-op on a table created
+    // before the self-use counterfactual existed. Rows scored earlier keep NULL until re-scored.
+    // Its own try: a failed ALTER must cost only the oracle upsert, never the whole handle —
+    // optimizer_runs, which the dispatch loop executes, is written through this same handle.
+    try {
+      const oracleCols = new Set(
+        (handle.prepare('PRAGMA table_info(oracle_daily)').all() as { name: string }[]).map((c) => c.name),
+      );
+      for (const col of ['selfuse_total_ore', 'selfuse_end_soc_kwh']) {
+        if (!oracleCols.has(col)) handle.exec(`ALTER TABLE oracle_daily ADD COLUMN ${col} REAL`);
+      }
+    } catch (err) {
+      console.error('oracle_daily self-use column migration failed:', err);
+    }
     db = handle;
     return db;
   } catch {

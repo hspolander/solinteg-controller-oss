@@ -185,7 +185,7 @@ export default function OracleCard({ data }: { data: OracleCardData | null }) {
             <Tile
               label="Fångat värde"
               value={data.medianCapturedPct == null ? '–' : `${Math.round(data.medianCapturedPct)} %`}
-              caption="av teoretiskt max"
+              caption="av batteriets möjliga värde"
             />
           </div>
         </div>
@@ -276,10 +276,13 @@ export default function OracleCard({ data }: { data: OracleCardData | null }) {
               {hoverDay.regretKr != null && (
                 <TrendRow color="var(--color-sell)" label="Tappat vs facit" value={kr(hoverDay.regretKr)} />
               )}
+              {hoverDay.baselineKr != null && (
+                <TrendRow label="Utan batteri" value={kr(hoverDay.baselineKr, 0)} />
+              )}
               {hoverDay.achievedKr != null && <TrendRow label="Uppnått värde" value={kr(hoverDay.achievedKr, 0)} />}
               {hoverDay.oracleKr != null && <TrendRow label="Facit (optimalt)" value={kr(hoverDay.oracleKr, 0)} />}
               {hoverDay.capturedPct != null && (
-                <TrendRow label="Fångat värde" value={`${Math.round(hoverDay.capturedPct)} %`} />
+                <TrendRow label="Fångat av batterivärdet" value={`${Math.round(hoverDay.capturedPct)} %`} />
               )}
             </div>
           )}
@@ -293,6 +296,8 @@ export default function OracleCard({ data }: { data: OracleCardData | null }) {
         Facit = bästa möjliga styrning beräknad i efterhand med facit i hand (verkliga priser, sol och
         förbrukning). Ett dygn utvärderas när nästa dygn är komplett, så siffrorna släpar ~2 dygn.
         Gråa staplar = dygn som inte kan jämföras rättvist (ej skarp styrning eller datalucka).
+        Fångat värde = (uppnått − utan batteri) / (facit − utan batteri) — andelen av batteriets
+        möjliga bidrag som fångades, inte uppnått delat med facit rakt av.
       </div>
     </div>
   );

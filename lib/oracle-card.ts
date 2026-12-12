@@ -17,6 +17,8 @@ export interface OracleTrendDay {
   regretKr: number | null; // null when the day was unscorable
   achievedKr: number | null;
   oracleKr: number | null;
+  baselineKr: number | null; // net cash the day would have had with no battery at all — the
+  // implicit denominator anchor of capturedPct; surfaced so achieved/oracle/% visibly reconcile
   capturedPct: number | null; // share of the battery's theoretically possible value captured
 }
 
@@ -62,6 +64,7 @@ function toTrendDay(r: OracleDaySummaryRow): OracleTrendDay {
     regretKr: r.regretOre == null ? null : r.regretOre / 100,
     achievedKr: r.achievedTotalOre == null ? null : r.achievedTotalOre / 100,
     oracleKr: r.oracleTotalOre == null ? null : r.oracleTotalOre / 100,
+    baselineKr: r.baselineNetOre == null ? null : r.baselineNetOre / 100,
     capturedPct: capturedPct(r.achievedTotalOre, r.oracleTotalOre, r.baselineNetOre),
   };
 }

@@ -56,7 +56,13 @@ function stockholmTimeLabel(isoUtc: string): string {
   return label === '24:00' ? '00:00' : label; // some engines emit 24:00 at midnight
 }
 
+/** dispatch_loop.py plan_too_old_reason's detail: the loop has stopped following the plan. */
+export function isStalePlan(action: LatestControlAction): boolean {
+  return !!action.detail?.startsWith('latest plan is');
+}
+
 export function toneFor(action: LatestControlAction): DispatchTone {
+  if (action.outcome === 'applied' && isStalePlan(action)) return 'AVVAKTAR';
   // An applied 'hold' IS actively forced: the battery is frozen at 0 W in EMS mode
   // (inverter_control.force_hold), so it reads AKTIV like charge/discharge.
   if (action.outcome === 'applied') return action.plannedAction === 'idle' ? 'PLANERAT' : 'AKTIV';
@@ -75,8 +81,9 @@ export function actionLabel(action: LatestControlAction['plannedAction'], outcom
   if (action === 'discharge') return 'Urladdning';
   // The battery is frozen at 0 W while the grid (or, disarmed, the planner's solar hold) covers
   // the house — see dispatch_loop.py FORCED_ACTIONS.
-  if (action === 'hold') return 'Hålläge';
+  if (action === 'hold') return 'Håller';
   if (action === 'follow') return 'Täcker huset';
+  if (action === 'emulate') return 'Auto (emulerad)';
   return outcome === 'applied' ? 'Auto' : 'Överhoppad';
 }
 
@@ -133,7 +140,19 @@ function buildReason(a: LatestControlAction): { reason: string; warning?: string
       const priceNote = d.buyOre != null ? ` (slipper köpa för ${d.buyOre.toFixed(1)} öre/kWh)` : '';
       return { reason: `Batteriet täcker huset i automatiskt läge — växelriktaren följer lasten direkt${priceNote}.` };
     }
+    if (a.plannedAction === 'emulate') {
+      // Auto done from EMS mode (dispatch_loop.py resolve_emulation): the inverter stays in EMS
+      // BattCtrl and the loop sets battery = house load − PV every minute, because each switch of
+      // the working mode (register 50000) is a write to the inverter's flash.
+      return { reason: 'Batteriet följer huset som i automatiskt läge, utan lägesbyte — sparar skrivningar till växelriktarens flashminne.' };
+    }
     // idle
+    if (isStalePlan(a)) {
+      // dispatch_loop.py plan_too_old_reason: the newest plan is too old (or stamped in the
+      // future), so the loop has stopped following it and runs plain auto until a fresh one
+      // lands. Must not read as "följer planen": this is exactly when control has been dropped.
+      return { reason: 'Automatiskt läge — planen är för gammal, styrningen väntar på en ny plan.', warning: a.detail };
+    }
     if (a.detail && (a.detail.startsWith('no optimizer plan') || a.detail.startsWith('now falls outside'))) {
       return { reason: 'Automatiskt läge — ingen aktuell plan hittades.', warning: a.detail };
     }

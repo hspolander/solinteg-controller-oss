@@ -70,9 +70,6 @@ describe('actionLabel', () => {
   it('labels an applied idle as Auto', () => {
     expect(actionLabel('idle', 'applied')).toBe('Auto');
   });
-  it('labels hold as Hålläge', () => {
-    expect(actionLabel('hold', 'applied')).toBe('Hålläge');
-  });
   it('labels a skipped idle as Överhoppad', () => {
     expect(actionLabel('idle', 'skipped_divergence')).toBe('Överhoppad');
   });
@@ -223,6 +220,18 @@ describe('buildDispatchCardData', () => {
     expect(result?.current.reason).toContain('följer planen');
   });
 
+  it('a plan too old to follow reads as needs-attention, never "följer planen"', () => {
+    // dispatch_loop.py plan_too_old_reason logs an applied idle with this detail: control has
+    // been dropped until a fresh plan lands, and the card used to show PLANERAT/följer planen.
+    for (const detail of ['latest plan is 62 min old (limit 45)', 'latest plan is stamped 9 min in the future (clock wrong?)']) {
+      const result = buildDispatchCardData([action({ outcome: 'applied', plannedAction: 'idle', detail })], now);
+      expect(result?.current.badge).toBe('AVVAKTAR');
+      expect(result?.current.reason).toContain('planen är för gammal');
+      expect(result?.current.reason).not.toContain('följer planen');
+      expect(result?.current.warning).toBe(detail);
+    }
+  });
+
   it('surfaces a solar-shortfall skip with its gauge numbers and a warning line', () => {
     const result = buildDispatchCardData(
       [
@@ -299,6 +308,10 @@ describe('buildDispatchCardData', () => {
 
 describe('hold (executor-derived, dispatch_loop.py hold_decision)', () => {
   const now = new Date('2026-12-10T18:01:00.000Z');
+  it('labels an applied hold as Håller and reads it as an active state', () => {
+    expect(actionLabel('hold', 'applied')).toBe('Håller');
+    expect(toneFor(action({ outcome: 'applied', plannedAction: 'hold' }))).toBe('AKTIV');
+  });
   it('explains that the grid covers the house so the battery is saved for later', () => {
     const result = buildDispatchCardData(
       [action({ outcome: 'applied', plannedAction: 'hold', detailJson: { buyOre: 142.5 } })],
@@ -325,5 +338,18 @@ describe('follow (executor-derived, dispatch_loop.py follow_decision)', () => {
     );
     expect(result?.current.reason).toContain('automatiskt läge');
     expect(result?.current.reason).toContain('151.2');
+  });
+});
+
+describe('emulate (executor-derived, dispatch_loop.py resolve_emulation)', () => {
+  const now = new Date('2026-12-10T05:01:00.000Z');
+  it('labels an emulated auto as auto, active, and explains the flash-write saving', () => {
+    expect(actionLabel('emulate', 'applied')).toBe('Auto (emulerad)');
+    expect(toneFor(action({ outcome: 'applied', plannedAction: 'emulate' }))).toBe('AKTIV');
+    const result = buildDispatchCardData(
+      [action({ outcome: 'applied', plannedAction: 'emulate', powerW: -800 })],
+      now,
+    );
+    expect(result?.current.reason).toContain('flashminne');
   });
 });

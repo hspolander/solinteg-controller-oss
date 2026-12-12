@@ -8,6 +8,7 @@ import {
   toOptimizerSlots,
   computeOracleDay,
   windowEnergyBalance,
+  selfUseTrajectory,
 } from '../oracle';
 import type { OracleReadingRow, ArmedEventRow, OracleDayInputs } from '../oracle';
 import { BATTERY_KWH, BATTERY_MIN_SOC_KWH, GRID_KW, BATTERY_MAX_KW } from '../optimizer';
@@ -187,6 +188,33 @@ describe('windowEnergyBalance', () => {
     expect(lowPv.unclosedLossKwh as number).toBeCloseTo(0.5, 6);
   });
 
+  it('books the leftover as constant load up to 3 kWh/day, and flags what exceeds it', () => {
+    // Dull hour: pv 0.5, load 4, import 3.6, SoC flat → residual 0.1, no derate attempted.
+    // 0.1 kWh in 1 h is under the 0.125 kWh/h ceiling, so all of it is booked as load.
+    const dull = windowEnergyBalance(actuals(0.5, 4, 3.6, 0), socRamp(10, 10), DAY_MS, 4);
+    expect(dull.closureSkippedLowPv).toBe(true);
+    expect(dull.unclosedLossKwh as number).toBeCloseTo(0.1, 6);
+    expect(dull.lossAsLoadKwh).toBeCloseTo(0.1, 6);
+    expect(dull.lossLoadClamped).toBe(false);
+    expect(dull.openLossKwh as number).toBeCloseTo(0, 6);
+
+    // Broken-data-sized leftover (~1.96 kWh in one hour): only the ceiling is booked.
+    const broken = windowEnergyBalance(actuals(10, 4, 0, 1), socRamp(10, 12), DAY_MS, 4);
+    expect(broken.lossAsLoadKwh).toBeCloseTo(0.125, 6);
+    expect(broken.lossLoadClamped).toBe(true);
+    expect(broken.openLossKwh as number).toBeCloseTo((broken.unclosedLossKwh as number) - 0.125, 6);
+
+    // A healthy sunny window needs no second stage.
+    const ok = windowEnergyBalance(actuals(10, 4, 0, 5.7), socRamp(10, 10), DAY_MS, 4);
+    expect(ok.lossAsLoadKwh).toBe(0);
+    expect(ok.lossLoadClamped).toBe(false);
+
+    // No SoC anchors: nothing measured, nothing booked.
+    const noSoc = windowEnergyBalance(actuals(0.5, 4, 3.6, 0), [], DAY_MS, 4);
+    expect(noSoc.lossAsLoadKwh).toBe(0);
+    expect(noSoc.openLossKwh).toBeNull();
+  });
+
   it('skips sun-free windows and windows without SoC anchors', () => {
     const dark = windowEnergyBalance(actuals(0.5, 4, 4, 0), socRamp(10, 10), DAY_MS, 4);
     expect(dark.solarDerate).toBe(1); // pv below BALANCE_MIN_PV_KWH — nothing to scale
@@ -281,6 +309,34 @@ describe('baselineCashOre', () => {
     // slot 1: surplus 3.0 → capped at 2.75 × 50 = +137.5
     // slot 2: surplus capped 2.75 × −10 = −27.5 (negative price export is a real cost)
     expect(baselineCashOre(slots)).toBeCloseTo(-80 + 137.5 - 27.5, 6);
+  });
+});
+
+describe('selfUseTrajectory', () => {
+  const actuals = (solarKwh: number[], loadKwh: number[]) => ({
+    solarKwh,
+    loadKwh,
+    importKwh: [],
+    exportKwh: [],
+    coverage: 1,
+    interpolatedSlots: 0,
+    zeroFilledSlots: 0,
+  });
+
+  it('charges only from surplus solar and discharges only into the house deficit', () => {
+    const slots = toOptimizerSlots(priceDay('2026-06-29', 3, 200, 50), actuals([0, 2, 0.2], [0.5, 0.5, 1.2]));
+    const t = selfUseTrajectory(slots, 5);
+    expect(t[0].socAfter).toBeCloseTo(5 - 0.5 / ONE_WAY_EFF, 6); // deficit drawn from battery
+    expect(t[1].socAfter).toBeCloseTo(t[0].socAfter + 1.5 * ONE_WAY_EFF, 6); // surplus stored
+    expect(t[2].socAfter).toBeCloseTo(t[1].socAfter - 1.0 / ONE_WAY_EFF, 6); // never more than the deficit
+  });
+
+  it('stops at the floor and at capacity, and never pulls an out-of-range start into range', () => {
+    const slots = toOptimizerSlots(priceDay('2026-06-29', 2, 200, 50), actuals([0, 0], [2, 2]));
+    expect(selfUseTrajectory(slots, MIN_SOC + 0.5).map((s) => s.socAfter)).toEqual([MIN_SOC, MIN_SOC]);
+    expect(selfUseTrajectory(slots, MIN_SOC - 1)[1].socAfter).toBe(MIN_SOC - 1);
+    const sunny = toOptimizerSlots(priceDay('2026-06-29', 1, 200, 50), actuals([3], [0]));
+    expect(selfUseTrajectory(sunny, BATTERY_KWH - 0.1)[0].socAfter).toBe(BATTERY_KWH);
   });
 });
 
@@ -404,6 +460,10 @@ describe('computeOracleDay', () => {
     ).toBeLessThanOrEqual(0.25);
     // Self-use leaves real money on the table on a price-spread day; the oracle must find it.
     expect(row.regretOre as number).toBeGreaterThan(100);
+    // The day WAS self-use, so the self-use counterfactual must reproduce the achieved value
+    // (same physics, same continuation credit) — a controller gain of ≈ 0.
+    expect(Math.abs((row.achievedTotalOre as number) - (row.selfUseTotalOre as number))).toBeLessThan(25);
+    expect(row.selfUseEndSocKwh as number).toBeCloseTo(row.achievedEndSocKwh as number, 1);
     // The simulation books η-losses inside the battery, so the residual reflects only those.
     const balance = (row.diagnostics as { balance: { residualKwh: number } }).balance;
     expect(Math.abs(balance.residualKwh)).toBeLessThan(1.5);
@@ -442,6 +502,27 @@ describe('computeOracleDay', () => {
     // Slot-mean and boundary-interpolation noise only. A basis mismatch or a sign flip — the
     // failures this diagnostic exists to catch — would be kr-scale, not öre-scale.
     expect(Math.abs(acc.gapOre)).toBeLessThan(60);
+  });
+
+  it('a dark day\'s standby loss is paid on the model side too, so the accounting gap stays ~0', () => {
+    // The Oct 2026 failure: no sun, battery idle, and the grid meter imports 50 W more than the
+    // house-load register shows (inverter/BMS standby, 1.2 kWh/day). The meter paid for it; with
+    // no pv to derate, the model side used to get it free — a gap of 1.2 kWh × 200 öre = 240 öre.
+    const readings = constantReadings(DAY_MS, 48, { house_load_w: 1000, grid_w: -1050, soc_kwh: 10 });
+    const row = computeOracleDay(
+      makeInputs({ readings, achievedCashOre: -(1.05 * 24 * 200) }),
+    );
+    const d = row.diagnostics as {
+      balance: { lossAsLoadKwh: number; openLossKwh: number; closureSkippedLowPv: boolean };
+      accounting: { gapOre: number };
+    };
+    expect(d.balance.closureSkippedLowPv).toBe(true);
+    expect(d.balance.lossAsLoadKwh).toBeCloseTo(1.2, 2);
+    expect(d.balance.openLossKwh).toBeCloseTo(0, 3);
+    expect(Math.abs(d.accounting.gapOre)).toBeLessThan(5);
+    expect(row.params.lossAsLoadKwh).toBeCloseTo(1.2, 2);
+    // Idle battery on flat prices: the standby is unavoidable for the oracle as well.
+    expect(Math.abs(row.regretOre as number)).toBeLessThan(30);
   });
 
   it('flags a disarmed day as shadow, not ok', () => {

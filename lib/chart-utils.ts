@@ -1,3 +1,4 @@
+import { skattOverforingOre } from './constants';
 import { slotSolarKwh } from './slot-utils';
 import { stockholmSlotKey } from './economics';
 import type { PriceSlot } from './prices';
@@ -65,6 +66,17 @@ export interface ActionBand {
   x2: string;
   kind: BandKind;
   kwh: number; // planned energy behind the decision, summed over the band's slots (see bandFlowKwh)
+  // Of that, the energy-tax-refund share (see DispatchSlot.refundChargeKwh/refundExportKwh):
+  // a buy's kWh the plan sells back with the refund, a sell's kWh that earns it. 0 for hold.
+  refundKwh: number;
+  refundOre: number; // sell bands only: the refund the band's exports earn
+}
+
+/** The refund-attributed part of a slot's band flow (0 for hold, and when the refund is off). */
+function bandRefundKwh(d: DispatchSlot, kind: BandKind): number {
+  if (kind === 'buy') return d.refundChargeKwh ?? 0;
+  if (kind === 'sell') return d.refundExportKwh ?? 0;
+  return 0;
 }
 
 /** The flow a band's kind is classified from — buy: grid→battery, sell: battery→grid,
@@ -81,7 +93,13 @@ function bandFlowKwh(d: DispatchSlot, kind: BandKind): number {
 export function classifyBand(d: DispatchSlot, batteryFloorKwh: number): BandKind | null {
   if (d.gridToBatteryKwh >= DECISION_GRID_KWH) return 'buy';
   if (d.batteryToGridKwh >= DECISION_GRID_KWH) return 'sell';
-  if (d.loadFromGridKwh >= HOLD_LOAD_FROM_GRID_KWH && d.socAfter >= batteryFloorKwh + HOLD_SOC_HEADROOM_KWH) {
+  // dispatch_loop.py only ever holds an IDLE slot: a charge or discharge slot that leaves some
+  // load to the grid is executed as that charge/discharge, never a freeze.
+  if (
+    d.action === 'idle' &&
+    d.loadFromGridKwh >= HOLD_LOAD_FROM_GRID_KWH &&
+    d.socAfter >= batteryFloorKwh + HOLD_SOC_HEADROOM_KWH
+  ) {
     return 'hold';
   }
   return null;
@@ -102,6 +120,10 @@ export interface ChartPoint {
   gridToBatteryKwh: number | null;
   batteryToGridKwh: number | null;
   batteryToLoadKwh: number | null;
+  // Planned energy-tax-refund attribution (DispatchSlot.refund*), 0 when none, null without a plan.
+  refundChargeKwh: number | null;
+  refundExportKwh: number | null;
+  refundOre: number | null;
   // Measured (actual) per-slot battery flows, for the tooltip's plan-vs-actual reconciliation —
   // null when the slot has no reading coverage (future, or a poller gap). See lib/actual-flows.ts.
   actual: ActualSlotFlows | null;
@@ -148,8 +170,15 @@ export function buildActionBands(schedule: DispatchSlot[], batteryFloorKwh: numb
       let j = i + 1;
       while (j < schedule.length && classifyBand(schedule[j], batteryFloorKwh) === kind) j++;
       let kwh = 0;
-      for (let k = i; k < j; k++) kwh += bandFlowKwh(schedule[k], kind);
-      bands.push({ x1, x2: schedule[j - 1].startTime, kind, kwh: Math.round(kwh * 100) / 100 });
+      let refundKwh = 0;
+      let refundOre = 0;
+      for (let k = i; k < j; k++) {
+        kwh += bandFlowKwh(schedule[k], kind);
+        refundKwh += bandRefundKwh(schedule[k], kind);
+        if (kind === 'sell') refundOre += schedule[k].refundOre ?? 0;
+      }
+      const r2 = (x: number) => Math.round(x * 100) / 100;
+      bands.push({ x1, x2: schedule[j - 1].startTime, kind, kwh: r2(kwh), refundKwh: r2(refundKwh), refundOre: r2(refundOre) });
       i = j;
     } else {
       i++;
@@ -223,6 +252,8 @@ export function isBandDivergent(plannedKwh: number, actual: BandActualSummary): 
  * (useChartData) — Next.js never exposes non-NEXT_PUBLIC_ env vars to the client bundle, so a
  * direct import would silently read the hardcoded fallback instead of the deployment's real
  * env-configured value. Callers must pass the values resolved server-side (see app/page.tsx).
+ * skattOverforing is the flat SKATT_OVERFORING_ORE env override, or null to use the dated table
+ * (skattOverforingOre, which needs no env to be correct) — see skattOverforingEnvOverride.
  */
 export function buildChartData(
   prices: PriceSlot[],
@@ -230,18 +261,19 @@ export function buildChartData(
   profiles: Record<number, number[]>,
   dispatchByTime: Record<string, DispatchSlot>,
   batteryKwh: number,
-  skattOverforing: number,
+  skattOverforing: number | null,
   batteryFloorKwh: number,
   actualSocByTime: Record<string, number> = {},
   actualFlowsByTime: Record<string, ActualSlotFlows> = {},
   interventionsByTime: Record<string, string[]> = {},
+  forecastFromDisk = false,
 ): ChartPoint[] {
   return prices.map((slot) => {
-    const { kwh: solarKwh, source: solarSource } = slotSolarKwh(slot.startTime, forecast, profiles);
+    const { kwh: solarKwh, source: solarSource } = slotSolarKwh(slot.startTime, forecast, profiles, forecastFromDisk);
     const dispatch = dispatchByTime[slot.startTime];
     return {
       time: slot.startTime,
-      buy: slot.priceIncludingTaxAndSurcharge + skattOverforing,
+      buy: slot.priceIncludingTaxAndSurcharge + (skattOverforing ?? skattOverforingOre(slot.startTime)),
       sell: slot.price,
       socPct: dispatch ? Math.round((dispatch.socAfter / batteryKwh) * 1000) / 10 : null,
       actualSocPct: actualSocByTime[slot.startTime.slice(0, 16)] ?? null,
@@ -252,6 +284,9 @@ export function buildChartData(
       gridToBatteryKwh: dispatch ? dispatch.gridToBatteryKwh : null,
       batteryToGridKwh: dispatch ? dispatch.batteryToGridKwh : null,
       batteryToLoadKwh: dispatch ? dispatch.batteryToLoadKwh : null,
+      refundChargeKwh: dispatch ? (dispatch.refundChargeKwh ?? 0) : null,
+      refundExportKwh: dispatch ? (dispatch.refundExportKwh ?? 0) : null,
+      refundOre: dispatch ? (dispatch.refundOre ?? 0) : null,
       actual: actualFlowsByTime[slot.startTime] ?? null,
       interventions: interventionsByTime[slot.startTime] ?? [],
     };

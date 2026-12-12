@@ -2,7 +2,7 @@ import { getSolarProfileByMonth } from './solar';
 import { slotSolarKwh } from './slot-utils';
 import { slotConsumptionKwh, slotConsumptionFromLive } from './load';
 import type { TrailingLoadProfile } from './load';
-import { SKATT_OVERFÖRING } from './constants';
+import { skattOverforingOre } from './constants';
 import type { PriceData } from './prices';
 import type { OptimizerSlot } from './optimizer';
 
@@ -45,14 +45,12 @@ export function buildOptimizerSlots(
   forecastFromDisk = false,
 ): OptimizerSlot[] {
   return data.prices.map((slot) => {
-    const { kwh: solarKwh, source: rawSolarSource } = slotSolarKwh(slot.startTime, forecast, profiles);
-    const solarSource =
-      forecastFromDisk && rawSolarSource === 'forecast' ? ('stale' as const) : rawSolarSource;
+    const { kwh: solarKwh, source: solarSource } = slotSolarKwh(slot.startTime, forecast, profiles, forecastFromDisk);
     const date = slot.startTime.slice(0, 10);
     const loadSource = liveLoad ? 'live' : tempByDate?.[date] != null ? 'modeled' : 'baseline';
     return {
       startTime: slot.startTime,
-      buyPrice: slot.priceIncludingTaxAndSurcharge + SKATT_OVERFÖRING,
+      buyPrice: slot.priceIncludingTaxAndSurcharge + skattOverforingOre(slot.startTime),
       sellPrice: slot.price,
       solarKwh,
       solarSource,

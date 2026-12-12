@@ -21,7 +21,10 @@ import {
   REFUND_CREDIT_ENABLED,
   energyTaxRefundOre,
   SOLAR_FORECAST_MODEL,
+  consumerSubsidyMonth,
 } from './constants';
+import { readMonthSpotOre } from './telemetry';
+import { applySubsidyCredit, projectedMonthAvgOre, subsidyCreditOre } from './consumer-subsidy';
 
 export interface PlanResult {
   data: PriceData | null;
@@ -32,6 +35,9 @@ export interface PlanResult {
   // has to ride along here too or a page render silently loses that prop (undefined instead of
   // the real forecast) instead of staying byte-for-byte identical to before this extraction.
   solarForecast: Record<string, number[]> | null;
+  /** True when solarForecast is the last-good copy from disk (both live sources down) — the
+   *  chart labels it an older forecast rather than a fresh one. */
+  solarForecastFromDisk: boolean;
   dispatchSchedule: DispatchSlot[] | null;
   startSoc: number;
   socIsLive: boolean;
@@ -207,7 +213,18 @@ export async function producePlan(): Promise<PlanResult> {
       // sets it, so the facit stays hold-free. NB: hold is a pure relaxation of the solution
       // space, so that hold-free facit is NOT an upper bound on a hold-enabled plan — a
       // shadow-scored regret (see lib/oracle.ts) can legitimately go negative when hold helps.
-      dispatchSchedule = optimizeDispatch(optimizerSlots, startSoc, {
+      // Högkostnadsskydd credit (CONSUMER_SUBSIDY_* in constants.ts): the planner sees grid
+      // purchases in the named month as cheaper by the projected payback. Planning-only, like
+      // the surcharges above: optimizerSlots (logged below) keep the TRUE buy price.
+      let planSlots = optimizerSlots;
+      const subsidyMonth = consumerSubsidyMonth();
+      if (subsidyMonth) {
+        const avg = projectedMonthAvgOre(readMonthSpotOre(subsidyMonth, data.prices), subsidyMonth);
+        const credit = subsidyCreditOre(avg);
+        planSlots = applySubsidyCredit(optimizerSlots, subsidyMonth, credit);
+        console.log(`consumer subsidy ${subsidyMonth}: projected avg ${avg.toFixed(1)} öre -> credit ${credit.toFixed(1)} öre/kWh`);
+      }
+      dispatchSchedule = optimizeDispatch(planSlots, startSoc, {
         loadFactor: LOAD_FORECAST_MARGIN,
         deferralRateOrePerKwhHour: DEFERRAL_RATE_ORE_PER_KWH_HOUR,
         solarRiskPremiumOre: SOLAR_RISK_PREMIUM_ORE_PER_KWH,
@@ -226,5 +243,5 @@ export async function producePlan(): Promise<PlanResult> {
     }
   }
 
-  return { data, solarProfiles, solarForecast, dispatchSchedule, startSoc, socIsLive, inverterData };
+  return { data, solarProfiles, solarForecast, solarForecastFromDisk, dispatchSchedule, startSoc, socIsLive, inverterData };
 }

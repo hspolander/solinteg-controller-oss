@@ -64,6 +64,14 @@ describe('slotSolarKwh', () => {
     expect(source).toBe('forecast');
   });
 
+  it('tags a disk-cached forecast as stale, same numbers; a fallback slot stays typical', () => {
+    const forecast: Record<string, number[]> = {
+      '2026-06-15': Array(96).fill(0).map((_, i) => (i === slotIndex(12, 0) ? 1.23 : 0)),
+    };
+    expect(slotSolarKwh('2026-06-15T12:00:00', forecast, profiles, true)).toEqual({ kwh: 1.23, source: 'stale' });
+    expect(slotSolarKwh('2026-06-16T14:00:00', forecast, profiles, true).source).toBe('typical');
+  });
+
   it('falls back to static profile when forecast is null', () => {
     // June (month 6), Stockholm CEST = UTC+2, so local 14:00 = UTC 12:00
     // profiles[6][12] = 4.0 kWh/h → per slot = 4.0/4 = 1.0 kWh

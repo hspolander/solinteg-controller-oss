@@ -33,6 +33,8 @@ vi.mock('../telemetry', () => ({
   readRecentOracleDays: vi.fn(() => []),
   readDayAheadDispatch: vi.fn(),
   upsertOracleDaily: vi.fn(),
+  readOracleSelfUseGaps: vi.fn(),
+  updateOracleSelfUse: vi.fn(),
 }));
 vi.mock('../oracle', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../oracle')>();
@@ -51,6 +53,8 @@ import {
   readPriceSnapshot,
   readOracleDates,
   upsertOracleDaily,
+  readOracleSelfUseGaps,
+  updateOracleSelfUse,
 } from '../telemetry';
 import { computeOracleDay } from '../oracle';
 import { GET, addDays, midnightMs, slotsForDay, kr } from '@/app/api/oracle/route';
@@ -213,6 +217,25 @@ describe('GET /api/oracle', () => {
     const body = await (await GET(req('?date=2026-08-07&force=1'))).json();
     expect(computeOracleDay).toHaveBeenCalledOnce();
     expect(body.days[0].wrote).toBe(true);
+  });
+
+  it('selfuse=1 fills only the self-use columns, re-anchored on the STORED achieved total', async () => {
+    vi.mocked(readOracleSelfUseGaps).mockReturnValue([{ date: '2026-07-20', achievedTotalOre: 500 }]);
+    vi.mocked(updateOracleSelfUse).mockReturnValue(true);
+    // Today's code: achieved 913, self-use 800 ⇒ the controller added 113 öre that day.
+    vi.mocked(computeOracleDay).mockReturnValue({ ...ORACLE_ROW, selfUseTotalOre: 800, selfUseEndSocKwh: 9.5 } as never);
+    const body = await (await GET(req('?selfuse=1'))).json();
+    expect(body.days).toEqual([{ date: '2026-07-20', status: 'ok', wrote: true, controlGainKr: 1.13 }]);
+    expect(updateOracleSelfUse).toHaveBeenCalledWith('2026-07-20', 500 - 113, 9.5);
+    expect(upsertOracleDaily).not.toHaveBeenCalled(); // the scored figures are never rewritten
+  });
+
+  it('selfuse=1&dry=1 reports the gain without writing', async () => {
+    vi.mocked(readOracleSelfUseGaps).mockReturnValue([{ date: '2026-07-20', achievedTotalOre: 500 }]);
+    vi.mocked(computeOracleDay).mockReturnValue({ ...ORACLE_ROW, selfUseTotalOre: 800, selfUseEndSocKwh: 9.5 } as never);
+    const body = await (await GET(req('?selfuse=1&dry=1'))).json();
+    expect(body.days[0]).toMatchObject({ wrote: false, controlGainKr: 1.13 });
+    expect(updateOracleSelfUse).not.toHaveBeenCalled();
   });
 
   it('dry=1 computes but never writes', async () => {

@@ -41,6 +41,9 @@ function makePoint(time: string, overrides: Partial<ChartPoint> = {}): ChartPoin
     gridToBatteryKwh: null,
     batteryToGridKwh: null,
     batteryToLoadKwh: null,
+    refundChargeKwh: null,
+    refundExportKwh: null,
+    refundOre: null,
     actual: null,
     interventions: [],
     ...overrides,
@@ -98,7 +101,7 @@ describe('buildActionBands', () => {
       [makeDispatch('2026-06-28T10:00:00', 'charge', { gridToBatteryKwh: 2.0, gridKwh: 2.0 })],
       FLOOR,
     );
-    expect(buy[0]).toEqual({ x1: '2026-06-28T10:00:00', x2: '2026-06-28T10:00:00', kind: 'buy', kwh: 2.0 });
+    expect(buy[0]).toMatchObject({ x1: '2026-06-28T10:00:00', x2: '2026-06-28T10:00:00', kind: 'buy', kwh: 2.0 });
     // solar-funded charge while the house imports a little for load is NOT a buy decision —
     // exactly the case net gridKwh misclassified before attribution existed
     expect(
@@ -137,7 +140,19 @@ describe('buildActionBands', () => {
       [makeDispatch('2026-06-28T05:00:00', 'idle', { loadFromGridKwh: 0.4, socAfter: FLOOR + 5 })],
       FLOOR,
     );
-    expect(hold[0]).toEqual({ x1: '2026-06-28T05:00:00', x2: '2026-06-28T05:00:00', kind: 'hold', kwh: 0.4 });
+    expect(hold[0]).toMatchObject({ x1: '2026-06-28T05:00:00', x2: '2026-06-28T05:00:00', kind: 'hold', kwh: 0.4 });
+  });
+
+  it('hold is only ever an idle slot, like dispatch_loop.py — a small charge or a partial discharge is not a freeze', () => {
+    expect(
+      buildActionBands(
+        [
+          makeDispatch('2026-06-28T05:00:00', 'charge', { gridToBatteryKwh: 0.3, loadFromGridKwh: 0.4, socAfter: FLOOR + 5 }),
+          makeDispatch('2026-06-28T18:00:00', 'discharge', { loadFromGridKwh: 0.4, socAfter: FLOOR + 5 }),
+        ],
+        FLOOR,
+      ),
+    ).toEqual([]);
   });
 
   it('hold requires usable charge — a battery at/near the floor is not holding back', () => {
@@ -180,7 +195,7 @@ describe('buildActionBands', () => {
     ];
     const bands = buildActionBands(schedule, FLOOR);
     expect(bands).toHaveLength(1);
-    expect(bands[0]).toEqual({ x1: '2026-06-28T10:00:00', x2: '2026-06-28T10:30:00', kind: 'buy', kwh: 6.0 });
+    expect(bands[0]).toMatchObject({ x1: '2026-06-28T10:00:00', x2: '2026-06-28T10:30:00', kind: 'buy', kwh: 6.0 });
   });
 
   it('a sub-threshold slot inside a sell run splits it — the pause is signal, never merged over', () => {
@@ -191,8 +206,8 @@ describe('buildActionBands', () => {
     ];
     const bands = buildActionBands(schedule, FLOOR);
     expect(bands).toHaveLength(2);
-    expect(bands[0]).toEqual({ x1: '2026-06-28T20:30:00', x2: '2026-06-28T20:30:00', kind: 'sell', kwh: 2.5 });
-    expect(bands[1]).toEqual({ x1: '2026-06-28T21:00:00', x2: '2026-06-28T21:00:00', kind: 'sell', kwh: 2.4 });
+    expect(bands[0]).toMatchObject({ x1: '2026-06-28T20:30:00', x2: '2026-06-28T20:30:00', kind: 'sell', kwh: 2.5 });
+    expect(bands[1]).toMatchObject({ x1: '2026-06-28T21:00:00', x2: '2026-06-28T21:00:00', kind: 'sell', kwh: 2.4 });
   });
 
   it('creates separate bands for different kinds, skipping default slots', () => {
@@ -204,8 +219,8 @@ describe('buildActionBands', () => {
     ];
     const bands = buildActionBands(schedule, FLOOR);
     expect(bands).toHaveLength(2);
-    expect(bands[0]).toEqual({ x1: '2026-06-28T08:00:00', x2: '2026-06-28T08:00:00', kind: 'buy', kwh: 2.0 });
-    expect(bands[1]).toEqual({ x1: '2026-06-28T14:00:00', x2: '2026-06-28T14:15:00', kind: 'sell', kwh: 4.0 });
+    expect(bands[0]).toMatchObject({ x1: '2026-06-28T08:00:00', x2: '2026-06-28T08:00:00', kind: 'buy', kwh: 2.0 });
+    expect(bands[1]).toMatchObject({ x1: '2026-06-28T14:00:00', x2: '2026-06-28T14:15:00', kind: 'sell', kwh: 4.0 });
   });
 
   it('band kwh sums only the kind-relevant flow, not other grid traffic in the same slots', () => {
@@ -362,6 +377,14 @@ describe('buildChartData', () => {
     const [pt] = buildChartData(prices, forecast, profiles, {}, BATTERY_KWH, SKATT_OVERFÖRING, BATTERY_MIN_SOC_KWH);
     expect(pt.solarKwh).toBeCloseTo(2.5);
     expect(pt.solarSource).toBe('forecast');
+  });
+
+  it('marks forecast slots stale when the forecast came from disk (tooltip: "äldre prognos")', () => {
+    const prices = [makePrice('2026-06-28T12:00:00')];
+    const forecast = { '2026-06-28': Array(96).fill(0).map((_, i) => (i === 48 ? 2.5 : 0)) };
+    const [pt] = buildChartData(prices, forecast, profiles, {}, BATTERY_KWH, SKATT_OVERFÖRING, BATTERY_MIN_SOC_KWH, {}, {}, {}, true);
+    expect(pt.solarKwh).toBeCloseTo(2.5);
+    expect(pt.solarSource).toBe('stale');
   });
 
   it('falls back to profile when forecast is null', () => {
@@ -669,7 +692,7 @@ describe('buildLinePath / buildAreaPath', () => {
 
 describe('sumActualForBand', () => {
   function buildBand(kind: ActionBand['kind'], x1: string, x2: string, kwh: number): ActionBand {
-    return { x1, x2, kind, kwh };
+    return { x1, x2, kind, kwh, refundKwh: 0, refundOre: 0 };
   }
 
   it('sums the kind-relevant actual flow across the band (buy → gridToBatteryKwh)', () => {

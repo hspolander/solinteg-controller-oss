@@ -5,8 +5,7 @@ import { solarCalibrationByMonth } from './consumption-data';
 import { SITE_LATITUDE, SITE_LONGITUDE } from './constants';
 
 // Second-tier fallback for fetchSolarForecast/fetchDailyMeanTemp (lib/forecast.ts): when
-// Open-Meteo itself errors (a transient 502/503/timeout, not a sustained model outage — see
-// TELEMETRY.md's Open-Meteo-fallback-frequency check), fetch the same MET Nordic model straight
+// Open-Meteo itself errors (a transient 502/503/timeout, not a sustained model outage), fetch the same MET Nordic model straight
 // from MET Norway's own Thredds server instead of giving up straight to seasonal-average
 // climatology. Only meaningful when SOLAR_FORECAST_MODEL is 'metno_nordic' (see DOMAIN.md §5) —
 // this fetches that exact model by a different transport, not a substitute for whatever else you
@@ -16,6 +15,17 @@ import { SITE_LATITUDE, SITE_LONGITUDE } from './constants';
 // 2026-07-20 against its own docs/FAQ) — the raw MET Nordic shortwave-radiation grid only
 // exists on thredds.met.no as gridded NetCDF, hence this being a direct OPeNDAP point-query
 // rather than a simple second JSON endpoint.
+//
+// RELIABILITY-only, not an accuracy-equivalent alternative: backtested 2026-07-25 against the
+// site's own station over 2026-07-01..07-25, TWO ways (scripts/tools/compare-thredds-
+// fallback.mjs - a naive single-run version and a corrected multi-run-stitched version that
+// fairly matches Open-Meteo's own reconstruction method). Both agree: this direct fetch's
+// simple nearest-grid-cell lookup measures MAE ~103 W/m2 vs. Open-Meteo's ~78 (+~30% worse),
+// losing head-to-head ~32% of shared daylight hours, consistently across sky conditions - not
+// a lead-time artifact. Keep this as a fallback for when Open-Meteo is unreachable, not as
+// something to promote to primary or blend in - the two paths are not equivalent in accuracy,
+// only in nominal model choice. Likely fixable (untested) via bilinear/area-weighted grid
+// interpolation instead of nearest-cell, if ever worth the effort.
 //
 // Grid: 1km Lambert Conformal Conic, tangent at 63°N, central meridian 15°E
 // (+proj=lcc +lat_0=63 +lon_0=15 +lat_1=63 +lat_2=63 +R=6371000) — read live from the dataset's

@@ -5,6 +5,8 @@
  * GET /api/oracle?date=D     → compute exactly day D (YYYY-MM-DD, Stockholm)
  *        &force=1            → recompute even if a row exists (after code/config changes)
  *        &dry=1              → compute and return, but do not write oracle_daily
+ * GET /api/oracle?selfuse=1  → fill ONLY the self-use columns on every scored row still lacking
+ *                              them (rows from before 2026-11-01); &dry=1 works here too
  *
  * Curled nightly by solinteg-oracle.timer (same localhost-render pattern as
  * solinteg-telemetry.timer). A day D is scorable only once D+1 has fully elapsed — the oracle
@@ -26,15 +28,24 @@ import {
   readOracleDates,
   readRecentOracleDays,
   readDayAheadDispatch,
+  readOracleSelfUseGaps,
+  updateOracleSelfUse,
   upsertOracleDaily,
 } from '@/lib/telemetry';
 import type { OracleDaySummaryRow } from '@/lib/telemetry';
 import type { DispatchSlot } from '@/lib/optimizer';
 import { computeOracleDay, ARMED_SEGMENT_CAP_MS, SHADOW_SCORE_VERSION } from '@/lib/oracle';
+import type { OracleDayRow } from '@/lib/oracle';
 
 const SLOT_MS = 900_000;
 const SWEEP_DAYS = 14; // nightly self-healing window: recompute anything missing this far back
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// The four helpers below are exported ONLY so lib/__tests__/oracle-route.test.ts can reach
+// them. They are date/format arithmetic with no business logic of their own, but two of them
+// (midnightMs, and the slot-count guard in scoreDay that builds on it) are what make this route
+// correct on the two DST days a year, which is precisely the arithmetic this project has got
+// wrong before. Nothing outside this file and its test should import them.
 
 export function addDays(dateStr: string, n: number): string {
   const [y, m, d] = dateStr.split('-').map(Number);
@@ -76,6 +87,8 @@ interface DaySummary {
    *  across seasons; scripts/tools/oracle-diagnose.py pools it over a window, and this is the
    *  per-day input to that. */
   prizeKr?: number | null;
+  /** Day-D value over the inverter's own self-use mode: what the controller added. */
+  controlGainKr?: number | null;
   // Shadow: what the Solinteg optimizer's own day-ahead plan would have earned vs facit
   // (see shadow=1). Null when the day couldn't be shadow-scored — the reason is recorded as
   // a shadowDayAheadSkip diagnostic on the row, never silently.
@@ -104,7 +117,9 @@ function summaryRowToDay(r: OracleDaySummaryRow): DaySummary {
   };
 }
 
-function scoreDay(date: string, dry: boolean, shadow = false): DaySummary {
+/** Day D's oracle row, or the skip summary when its price curves are incomplete. shadow adds
+ *  the day-ahead plan's shadow score (see the shadow=1 parameter). */
+function computeRow(date: string, shadow = false): OracleDayRow | DaySummary {
   const d1 = addDays(date, 1);
   const dayStartMs = midnightMs(date);
   const dayEndMs = midnightMs(d1);
@@ -152,7 +167,7 @@ function scoreDay(date: string, dry: boolean, shadow = false): DaySummary {
     planDayAheadD = full ? full.filter((d) => d.startTime.startsWith(date)) : null;
   }
 
-  const row = computeOracleDay({
+  return computeOracleDay({
     date,
     dayStartMs,
     priceSlotsD: slotsD,
@@ -162,6 +177,31 @@ function scoreDay(date: string, dry: boolean, shadow = false): DaySummary {
     achievedCashOre,
     planDayAheadD,
   });
+}
+
+const isSkip = (r: OracleDayRow | DaySummary): r is DaySummary => 'wrote' in r;
+
+/**
+ * Fill in the self-use counterfactual on a row scored before it existed, leaving every other
+ * column as stored (add the new figure, don't rewrite Facit history).
+ * The stored achieved total was valued with the optimizer of its day, so the raw new self-use
+ * total isn't comparable with it; what is carried over is the GAP today's code measures between
+ * the two (same code, same continuation basis), re-anchored on the stored achieved total.
+ */
+function backfillSelfUse(date: string, storedAchievedOre: number, dry: boolean): DaySummary {
+  const row = computeRow(date);
+  if (isSkip(row)) return row;
+  if (row.achievedTotalOre === null || row.selfUseTotalOre === null || row.selfUseEndSocKwh === null) {
+    return { date, status: row.status, wrote: false, reason: 'not scorable now' };
+  }
+  const gainOre = row.achievedTotalOre - row.selfUseTotalOre;
+  const wrote = dry ? false : updateOracleSelfUse(date, storedAchievedOre - gainOre, row.selfUseEndSocKwh);
+  return { date, status: row.status, wrote, controlGainKr: kr(gainOre) };
+}
+
+function scoreDay(date: string, dry: boolean, shadow = false): DaySummary {
+  const row = computeRow(date, shadow);
+  if (isSkip(row)) return row;
 
   // Persist the shadow score alongside the row so the Facit can show it without a live
   // recompute (control_armed=false makes regret_ore's achieved side the incumbent's, while
@@ -196,6 +236,10 @@ function scoreDay(date: string, dry: boolean, shadow = false): DaySummary {
     armedFraction: row.armedFraction,
     readingCoverage: row.readingCoverage,
     balanceResidualKwh: balance ? balance.residualKwh : null,
+    controlGainKr:
+      row.achievedTotalOre !== null && row.selfUseTotalOre !== null
+        ? kr(row.achievedTotalOre - row.selfUseTotalOre)
+        : null,
     prizeKr:
       row.oracleDayCashOre !== null && row.oracleDayWearOre !== null && row.baselineNetOre !== null
         ? kr(row.oracleDayCashOre - row.oracleDayWearOre - row.baselineNetOre)
@@ -229,6 +273,10 @@ export async function GET(request: Request) {
       readRecentOracleDays(SWEEP_DAYS + 4).map((r) => [r.date, r] as const),
     );
 
+    if (url.searchParams.get('selfuse') === '1') {
+      const days = readOracleSelfUseGaps().map((g) => backfillSelfUse(g.date, g.achievedTotalOre, dry));
+      return Response.json({ days });
+    }
     if (dateParam) {
       if (!DATE_RE.test(dateParam)) {
         return Response.json({ error: `bad date: ${dateParam}` }, { status: 400 });

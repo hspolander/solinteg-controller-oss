@@ -35,7 +35,7 @@ const WRITERS: { file: string; tables: string[] }[] = [
   { file: 'lib/telemetry/core.ts', tables: ['price_snapshots', 'optimizer_runs', 'oracle_daily'] },
   { file: 'scripts/services/modbus_poller.py', tables: ['readings'] },
   { file: 'scripts/services/weather_poller.py', tables: ['weather'] },
-  { file: 'scripts/services/dispatch_loop.py', tables: ['control_actions'] },
+  { file: 'scripts/services/dispatch_loop.py', tables: ['control_actions', 'mode_writes'] },
 ];
 
 const read = (rel: string) => readFileSync(join(repoRoot, rel), 'utf-8');
@@ -76,9 +76,9 @@ function addedColumns(text: string): Map<string, string[]> {
 const canonical = createdColumns(read('deploy/schema.sql'));
 
 describe('deploy/schema.sql covers every telemetry.db table', () => {
-  it('declares all six tables', () => {
+  it('declares all seven tables', () => {
     expect([...canonical.keys()].sort()).toEqual([
-      'control_actions', 'optimizer_runs', 'oracle_daily',
+      'control_actions', 'mode_writes', 'optimizer_runs', 'oracle_daily',
       'price_snapshots', 'readings', 'weather',
     ]);
   });

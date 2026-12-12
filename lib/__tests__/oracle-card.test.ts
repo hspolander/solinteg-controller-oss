@@ -85,6 +85,12 @@ describe('buildOracleCardData', () => {
     expect(result?.days).toHaveLength(2);
     expect(result?.days[1].status).toBe('skipped_no_readings');
     expect(result?.days[1].regretKr).toBeNull();
+    expect(result?.days[1].baselineKr).toBeNull();
+  });
+
+  it('carries the baseline (no-battery) value alongside achieved/oracle', () => {
+    const result = buildOracleCardData([day({ baselineNetOre: 2000 })]);
+    expect(result?.latest.baselineKr).toBeCloseTo(20);
   });
 
   it('carries the regret split for the headline day', () => {

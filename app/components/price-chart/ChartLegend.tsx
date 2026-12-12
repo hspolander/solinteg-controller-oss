@@ -1,5 +1,7 @@
 'use client';
 
+import { REFUND_MARK } from './ChartBands';
+
 /**
  * The key above the plot, and the three layer toggles.
  *
@@ -95,6 +97,10 @@ export default function ChartLegend({
               style={{ background: 'color-mix(in srgb, var(--color-hold-band) 55%, transparent)' }}
             />
             Sparar
+          </span>
+          <span className="flex items-center gap-1" title="Nätköpt el som säljs tillbaka från batteriet: energiskatten betalas tillbaka (36 öre/kWh 2026, söks per år)">
+            <span style={{ color: 'var(--econ-green)' }}>{REFUND_MARK}</span>
+            skatteåterbet.
           </span>
         </ToggleChip>
       )}

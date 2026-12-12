@@ -3,6 +3,7 @@ import {
   optimizeDispatch,
   evaluateDispatch,
   refundEarnedOre,
+  refundAttribution,
   BATTERY_KWH,
   GRID_KW,
   BATTERY_MAX_KW,
@@ -904,12 +905,12 @@ describe('refund-aware planning (energy-tax refund on grid-charged energy fed ba
     // rate is near-exact; planning on 0 would switch the feature off every 1 January. (A refund
     // claim is computed with the actual rate anyway.)
     expect(energyTaxRefundOre('2026-12-31T23:45:00')).toBe(36);
-    expect(energyTaxRefundOre('2027-01-01T00:00:00')).toBe(36);
-    expect(energyTaxRefundOre('2031-06-01T03:00:00')).toBe(36);
+    expect(energyTaxRefundOre('2027-01-01T00:00:00')).toBe(36.2); // the confirmed 2027 rate
+    expect(energyTaxRefundOre('2031-06-01T03:00:00')).toBe(36.2); // carried forward from 2027
     const slots = nightThenMorningPeak().map((s) => ({ ...s, startTime: s.startTime.replace('2026', '2031') }));
     const d = optimizeDispatch(slots, MIN_SOC, { refundCreditOre: energyTaxRefundOre });
     expect(bought(d)).toBeGreaterThan(10); // the refund-only night buy still happens in 2031
-    expect(d).toEqual(optimizeDispatch(slots, MIN_SOC, { refundCreditOre: refund36 }));
+    expect(d).toEqual(optimizeDispatch(slots, MIN_SOC, { refundCreditOre: () => 36.2 }));
   });
 
   it('before the refund existed (pre-2026) an export earns nothing', () => {
@@ -929,5 +930,37 @@ describe('refund-aware planning (energy-tax refund on grid-charged energy fed ba
     // the house draining below the grid-origin pool cuts it
     const drained = [row(10, 0, 5 + 10 * eff), row(0, 0, MIN_SOC + 3), row(0, 20, MIN_SOC)];
     expect(refundEarnedOre(drained, [1, 1, 1], 5)).toBeCloseTo(3 * eff, 6);
+  });
+
+  it('refundAttribution: traces each refunded export back to the buys it came from', () => {
+    const eff = Math.sqrt(BATTERY_RT_EFF);
+    const row = (g2b: number, b2g: number, socAfter: number) => ({
+      startTime: '', action: 'idle' as const, gridKwh: 0, solarExportKwh: 0, batteryToGridKwh: b2g,
+      gridToBatteryKwh: g2b, batteryToLoadKwh: 0, loadFromGridKwh: 0, socAfter,
+    });
+    // two buys of 4 kWh, a credited sell of 5 kWh, then an uncredited sell of the rest
+    const d = [
+      row(4, 0, MIN_SOC + 4 * eff),
+      row(4, 0, MIN_SOC + 8 * eff),
+      row(0, 5, MIN_SOC + 8 * eff - 5 / eff),
+      row(0, 3, MIN_SOC),
+    ];
+    const credit = [36, 36, 36, 0];
+    const att = refundAttribution(d, credit, MIN_SOC);
+    expect(att[2].exportKwh).toBeCloseTo(5, 6);
+    expect(att[2].ore).toBeCloseTo(5 * 36, 6);
+    expect(att[3].exportKwh).toBe(0); // an uncredited slot earns nothing
+    expect(att[0].chargeKwh).toBeCloseTo(4, 6); // FIFO: the first buy is sold back in full
+    expect(att[1].chargeKwh).toBeCloseTo(5 / eff / eff - 4, 6);
+    expect(att.reduce((s, a) => s + a.ore, 0)).toBeCloseTo(refundEarnedOre(d, credit, MIN_SOC), 9);
+  });
+
+  it('annotates the plan with the refund it plans to earn, on both the buys and the sells', () => {
+    const slots = nightThenMorningPeak(0);
+    const d = optimizeDispatch(slots, MIN_SOC, { refundCreditOre: refund36 });
+    const ore = d.reduce((s, x) => s + (x.refundOre ?? 0), 0);
+    expect(ore).toBeGreaterThan(300);
+    expect(ore).toBeCloseTo(refundEarnedOre(d, slots.map(() => 36), MIN_SOC), 0);
+    expect(d.some((x) => (x.refundChargeKwh ?? 0) > 0)).toBe(true);
   });
 });

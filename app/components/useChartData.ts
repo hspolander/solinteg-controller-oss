@@ -21,12 +21,13 @@ export function useChartData(
   solarForecast: Record<string, number[]> | null | undefined,
   dispatchSchedule: DispatchSlot[] | null | undefined,
   batteryKwh: number,
-  skattOverforing: number,
+  skattOverforing: number | null,
   batteryFloorKwh: number,
   actualSocByTime: Record<string, number> = {},
   pastDispatchSlots: DispatchSlot[] | null | undefined = [],
   actualFlowsByTime: Record<string, ActualSlotFlows> = {},
   interventionsByTime: Record<string, string[]> = {},
+  solarForecastFromDisk = false,
 ) {
   // Past slots first, live schedule second: on the one key both could theoretically share (the
   // live plan's first slot vs a past run's last, which readPastDispatchSlots' cutoff already
@@ -59,6 +60,7 @@ export function useChartData(
         actualSocByTime,
         actualFlowsByTime,
         interventionsByTime,
+        solarForecastFromDisk,
       ),
     [
       data.prices,
@@ -71,6 +73,7 @@ export function useChartData(
       actualSocByTime,
       actualFlowsByTime,
       interventionsByTime,
+      solarForecastFromDisk,
     ],
   );
 

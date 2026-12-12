@@ -104,3 +104,12 @@ describe('Action contract: lib/optimizer.ts <-> scripts/services/dispatch_loop.p
     expect(pyTuple('AUTO_ACTIONS')).toEqual(['idle']);
   });
 });
+
+describe('dispatch card ↔ dispatch_loop.py detail prefixes', () => {
+  // lib/dispatch-card.ts recognises these decide() details by prefix to tell the owner that the
+  // loop is NOT following a plan. A reworded Python message would silently fall through to
+  // "följer planen", so pin each prefix to the Python source.
+  it.each(['latest plan is', 'no optimizer plan', 'now falls outside'])('%s', (prefix) => {
+    expect(dispatchSrc).toContain(`"${prefix}`);
+  });
+});

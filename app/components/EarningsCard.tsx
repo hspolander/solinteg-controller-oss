@@ -1,4 +1,8 @@
+'use client';
+
+import { useState, type ReactNode } from 'react';
 import type { EconSummary, EconTotals } from '@/lib/economics';
+import type { OracleMonthRow } from '@/lib/telemetry';
 
 function kr(n: number, digits = 0): string {
   return new Intl.NumberFormat('sv-SE', {
@@ -16,8 +20,84 @@ function fmtKwh(n: number): string {
 const UP_ARROW = 'M12 20 V7 M6.5 12.5 L12 7 L17.5 12.5';
 const DOWN_ARROW = 'M12 4 V17 M6.5 11.5 L12 17 L17.5 11.5';
 
-function Tile({ label, totals, digits }: { label: string; totals: EconTotals; digits: number }) {
-  const net = totals.netKr;
+const MONTH_FMT = new Intl.DateTimeFormat('sv-SE', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+/** "2026-10" → "Oktober 2026". */
+function monthLabel(ym: string): string {
+  const s = MONTH_FMT.format(new Date(`${ym}-15T12:00:00Z`));
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function StepButton({ dir, disabled, onClick }: { dir: 'prev' | 'next'; disabled: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={dir === 'prev' ? 'Föregående månad' : 'Nästa månad'}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex h-5 w-5 items-center justify-center rounded-md text-[13px] font-bold leading-none"
+      style={{
+        background: 'var(--track-bg)',
+        color: 'var(--text-muted)',
+        opacity: disabled ? 0.35 : 1,
+        cursor: disabled ? 'default' : 'pointer',
+      }}
+    >
+      {dir === 'prev' ? '‹' : '›'}
+    </button>
+  );
+}
+
+function signedKr(n: number): string {
+  return `${n > 0.5 ? '+' : n < -0.5 ? '−' : ''}${kr(Math.abs(n))}`;
+}
+
+/**
+ * The month tile's Facit lines, anchored on the tile's own netto so all three numbers read on
+ * one scale: best possible = netto + Σregret; without control = meter netto − Σ(achieved −
+ * self-use). The refund is dropped from the latter because self-use never sells grid energy
+ * back, so it earns none. The oracle sums cover only scored days (it lags two days, and skips
+ * unscorable ones) while netto covers every day with data — hence the day count shown.
+ */
+function FacitRows({ totals, days, facit }: { totals: EconTotals; days: number; facit: OracleMonthRow }) {
+  const best = totals.netKr + totals.refundKr + facit.regretOre / 100;
+  const selfUse = facit.selfUseDays === facit.scoredDays ? totals.netKr - facit.controlGainOre / 100 : null;
+  const row = (label: string, value: number, title: string) => (
+    <div className="flex items-center gap-1.5" title={title}>
+      <span className="text-[10.5px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+        {label}
+      </span>
+      <span className="ml-auto text-[10.5px] font-bold">{signedKr(value)}</span>
+    </div>
+  );
+  return (
+    <div className="mt-1 flex flex-col gap-1.5 border-t pt-1.5" style={{ borderColor: 'var(--divider)' }}>
+      {row('Bästa möjliga', best, 'Facit: vad perfekt styrning med facit i hand hade gett samma månad.')}
+      {selfUse !== null &&
+        row('Utan styrning', selfUse, 'Facit: växelriktarens eget självförbrukningsläge hela månaden, samma sol och förbrukning.')}
+      <span className="text-[9.5px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+        Facit för {facit.scoredDays} av {days} dagar
+      </span>
+    </div>
+  );
+}
+
+function Tile({
+  label,
+  totals,
+  digits,
+  nav,
+  footer,
+}: {
+  label: string;
+  totals: EconTotals;
+  digits: number;
+  nav?: ReactNode;
+  footer?: ReactNode;
+}) {
+  // Net INCLUDING the estimated energy-tax refund: it is real money for the trades made, just
+  // paid out per calendar year, and leaving it out made refund-earning trades read as losses.
+  const net = totals.netKr + totals.refundKr;
   const fav = net > 0.005;
   const unfav = net < -0.005;
   const netColor = fav ? 'var(--econ-green)' : unfav ? 'var(--econ-red)' : 'var(--econ-gray)';
@@ -37,9 +117,12 @@ function Tile({ label, totals, digits }: { label: string; totals: EconTotals; di
       className="flex min-w-0 flex-1 flex-col gap-1.5 rounded-2xl"
       style={{ background: tint, padding: '9px 12px 10px' }}
     >
-      <span className="text-[10.5px] font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-        {label}
-      </span>
+      <div className="flex items-center gap-1.5">
+        <span className="text-[10.5px] font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+          {label}
+        </span>
+        {nav && <div className="ml-auto flex items-center gap-1">{nav}</div>}
+      </div>
 
       {/* Net number + caption on one line (v5) — was stacked caption-above-number. */}
       <div className="flex items-baseline gap-1.5">
@@ -82,12 +165,37 @@ function Tile({ label, totals, digits }: { label: string; totals: EconTotals; di
             · {kr(totals.incomeKr, digits)}
           </span>
         </div>
+        {totals.refundKwh > 0.005 && (
+          <div className="flex items-center gap-1.5" title="Beräknad återbetalning av energiskatt på nätköpt el som lagrats i batteriet och sålts tillbaka. Söks per kalenderår.">
+            <span className="text-center text-[11px] font-bold" style={{ width: 13, color: 'var(--econ-green)', flex: 'none' }}>
+              ↩
+            </span>
+            <span className="text-[10.5px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+              Skatteåterb.
+            </span>
+            <span className="ml-auto text-[10.5px] font-bold">{fmtKwh(totals.refundKwh)}</span>
+            <span className="text-[10px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+              · {kr(totals.refundKr, digits)}
+            </span>
+          </div>
+        )}
+        {footer}
       </div>
     </div>
   );
 }
 
-export default function EarningsCard({ summary }: { summary: EconSummary | null }) {
+export default function EarningsCard({
+  summary,
+  facitMonths = [],
+}: {
+  summary: EconSummary | null;
+  facitMonths?: OracleMonthRow[];
+}) {
+  // Index into summary.months; null = follow the latest month (the current one, normally), so
+  // an auto-refresh that adds a new month still lands on it unless the user has stepped back.
+  const [picked, setPicked] = useState<number | null>(null);
+
   if (!summary || summary.allTime.readingCount === 0) {
     return (
       <div className="card-surface box-border min-w-0 p-5 order-4 min-[1600px]:order-none min-[1600px]:[grid-column:1/span_2] min-[1600px]:[grid-row:2]">
@@ -100,6 +208,25 @@ export default function EarningsCard({ summary }: { summary: EconSummary | null 
       </div>
     );
   }
+
+  const months = summary.months;
+  const last = months.length - 1;
+  const idx = picked === null ? last : Math.min(picked, last);
+  const shown = months[idx];
+  // summary.month is the CURRENT calendar month; if it has data it is also months' last entry.
+  const isCurrent = !shown || (idx === last && summary.month.readingCount > 0);
+  const monthTitle = isCurrent ? 'Denna månad' : monthLabel(shown.month);
+  const monthTotals = isCurrent ? summary.month : shown.totals;
+  const monthNav =
+    months.length > 1 ? (
+      <>
+        <StepButton dir="prev" disabled={idx <= 0} onClick={() => setPicked(Math.max(0, idx - 1))} />
+        <StepButton dir="next" disabled={idx >= last} onClick={() => setPicked(idx + 1 >= last ? null : idx + 1)} />
+      </>
+    ) : undefined;
+  const facit = shown && facitMonths.find((f) => f.month === shown.month);
+  const monthFacit =
+    facit && facit.scoredDays > 0 ? <FacitRows totals={monthTotals} days={shown.days} facit={facit} /> : undefined;
 
   return (
     <div
@@ -136,7 +263,7 @@ export default function EarningsCard({ summary }: { summary: EconSummary | null 
       <div className="@container">
         <div className="flex flex-col gap-2.5 @min-[600px]:flex-row @min-[600px]:items-stretch @min-[600px]:gap-3.5">
           <Tile label="Idag" totals={summary.today} digits={2} />
-          <Tile label="Denna månad" totals={summary.month} digits={0} />
+          <Tile label={monthTitle} totals={monthTotals} digits={0} nav={monthNav} footer={monthFacit} />
           <Tile label="Totalt" totals={summary.allTime} digits={0} />
         </div>
       </div>
@@ -147,7 +274,8 @@ export default function EarningsCard({ summary }: { summary: EconSummary | null 
         className="mt-3.5 border-t pt-2.5 text-[10.5px] font-semibold"
         style={{ borderColor: 'var(--divider)', color: 'var(--text-muted)' }}
       >
-        Netto = intäkt (sålt) − kostnad (köpt) till periodens priser.
+        Netto = intäkt (sålt) − kostnad (köpt) till periodens priser + beräknad skatteåterbetalning
+        (energiskatt på nätköpt el som sålts tillbaka från batteriet, betalas ut per år).
       </div>
     </div>
   );

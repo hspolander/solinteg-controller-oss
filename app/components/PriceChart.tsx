@@ -47,6 +47,7 @@ interface Props {
   data: PriceData;
   solarProfiles: Record<number, number[]>;
   solarForecast?: Record<string, number[]> | null;
+  solarForecastFromDisk?: boolean; // forecast is the last-good disk copy → tooltip says "äldre prognos"
   dispatchSchedule?: DispatchSlot[] | null;
   pastDispatchSlots?: DispatchSlot[] | null; // reconstructed historical decision bands (see lib/telemetry readPastDispatchSlots)
   startSocKwh?: number; // SoC the optimizer planned from
@@ -59,7 +60,7 @@ interface Props {
   // non-NEXT_PUBLIC_ env vars to the client bundle — a direct import would silently read the
   // hardcoded fallback instead of the deployment's real env-configured value.
   batteryKwh: number;
-  skattOverforing: number;
+  skattOverforing: number | null; // flat env override, or null → the dated table (lib/constants.ts)
   batteryFloorKwh: number;
 }
 
@@ -115,6 +116,7 @@ export default function PriceChart({
   data,
   solarProfiles,
   solarForecast,
+  solarForecastFromDisk,
   dispatchSchedule,
   pastDispatchSlots,
   startSocKwh,
@@ -151,6 +153,7 @@ export default function PriceChart({
     pastDispatchSlots,
     actualFlowsByTime,
     interventionsByTime,
+    solarForecastFromDisk,
   );
 
   const hasActualSoc = chartData.some((d) => d.actualSocPct != null);

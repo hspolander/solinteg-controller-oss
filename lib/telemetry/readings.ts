@@ -6,7 +6,7 @@
  * timestamp is the forecast-vs-actual feedback loop described in DESIGN-reserve.md.
  */
 import { getDb, readOrFallback } from './core';
-import { stockholmParts, stockholmToUtc } from '../prices';
+import { stockholmParts, stockholmMidnightUtc } from '../prices';
 import type { PriceData } from '../prices';
 import type { TrailingLoadProfile } from '../load';
 import type { FlowReading } from '../actual-flows';
@@ -21,6 +21,7 @@ import {
   type PriceLookup,
 } from '../economics';
 import type { PriceSlot } from '../prices';
+import { exportBonusOre } from '../constants';
 
 /**
  * Record the price curve as the optimizer saw it. Upsert keyed on date: the last write
@@ -102,7 +103,7 @@ export function readReadings(sinceIso?: string, beforeIso?: string): EconReading
       params.push(beforeIso);
     }
     const sql =
-      'SELECT timestamp, grid_w FROM readings' +
+      'SELECT timestamp, grid_w, battery_w, soc_pct FROM readings' +
       (where.length ? ` WHERE ${where.join(' AND ')}` : '') +
       ' ORDER BY timestamp';
     return handle.prepare(sql).all(...params) as unknown as EconReading[];
@@ -144,14 +145,14 @@ export function buildPriceLookup(): PriceLookup {
 let frozenDaily: Map<string, EconTotals> | null = null;
 let frozenBoundaryIso: string | null = null;
 let frozenForDate: string | null = null;
+let frozenRefundPoolKwh = 0; // the refund's grid-origin pool at the boundary, for the live pass
 
 /**
  * Daily buy/sell economics over all logged readings, split at (approximately) today's
  * Stockholm midnight: everything before it comes from the per-day cache above, only
- * readings after it are read and valued per call. The boundary uses the CURRENT UTC
- * offset, so on a DST transition day it can be an hour off real midnight — harmless,
- * because days are bucketed by true Stockholm date in both passes and a date landing in
- * both is summed by mergeDailyEconomics, never overwritten. The one reading straddling
+ * readings after it are read and valued per call. The boundary is real Stockholm midnight
+ * (stockholmMidnightUtc), also on the DST days; days are bucketed by true Stockholm date in
+ * both passes anyway and a date landing in both is summed by mergeDailyEconomics. The one reading straddling
  * the boundary is valued at defaultIntervalMs instead of its real successor gap (≤60 s
  * of one reading per day — noise).
  */
@@ -160,12 +161,16 @@ export function readDailyEconomics(now: Date = new Date()): Map<string, EconTota
     const today = stockholmDateOf(now.toISOString());
     if (frozenDaily === null || frozenForDate !== today) {
       const p = stockholmParts(now);
-      const boundary = stockholmToUtc(p.year, p.month0, p.day, p.utcOffset, 0, 0).toISOString();
-      frozenDaily = computeDailyEconomics(readReadings(undefined, boundary), buildPriceLookup());
+      const boundary = stockholmMidnightUtc(p.year, p.month0, p.day).toISOString();
+      const pool = { kwh: 0 };
+      frozenDaily = computeDailyEconomics(readReadings(undefined, boundary), buildPriceLookup(), { refundPool: pool });
+      frozenRefundPoolKwh = pool.kwh;
       frozenBoundaryIso = boundary;
       frozenForDate = today;
     }
-    const live = computeDailyEconomics(readReadings(frozenBoundaryIso!), buildPriceLookup());
+    const live = computeDailyEconomics(readReadings(frozenBoundaryIso!), buildPriceLookup(), {
+      refundPool: { kwh: frozenRefundPoolKwh },
+    });
     return mergeDailyEconomics(frozenDaily, live);
   });
 }
@@ -180,7 +185,7 @@ export function readTodaySocHistory(now: Date = new Date()): { timestamp: string
   // Falls back to [] when the table is absent (poller never ran) or unreadable.
   return readOrFallback([] as { timestamp: string; soc_pct: number }[], (handle) => {
     const p = stockholmParts(now);
-    const boundary = stockholmToUtc(p.year, p.month0, p.day, p.utcOffset, 0, 0).toISOString();
+    const boundary = stockholmMidnightUtc(p.year, p.month0, p.day).toISOString();
     return handle
       .prepare('SELECT timestamp, soc_pct FROM readings WHERE timestamp >= ? ORDER BY timestamp')
       .all(boundary) as unknown as { timestamp: string; soc_pct: number }[];
@@ -196,12 +201,41 @@ export function readTodayFlowRows(now: Date = new Date()): FlowReading[] {
   // Falls back to [] when the table is absent (poller never ran) or unreadable.
   return readOrFallback([] as FlowReading[], (handle) => {
     const p = stockholmParts(now);
-    const boundary = stockholmToUtc(p.year, p.month0, p.day, p.utcOffset, 0, 0).toISOString();
+    const boundary = stockholmMidnightUtc(p.year, p.month0, p.day).toISOString();
     return handle
       .prepare(
         'SELECT timestamp, pv_w, house_load_w, battery_w FROM readings WHERE timestamp >= ? ORDER BY timestamp',
       )
       .all(boundary) as unknown as FlowReading[];
+  });
+}
+
+export interface LatestWeather {
+  timestamp: string;
+  temp_c: number | null;
+  solar_wm2: number | null;
+  humidity_pct: number | null;
+  wind_ms: number | null;
+  rain_day_mm: number | null;
+}
+
+/**
+ * Most recent weather-station reading (display-only — see app/components/WeatherCard.tsx).
+ * The station's irradiance is NOT wired into the optimizer; the solar forecast comes from
+ * Open-Meteo (lib/forecast.ts). This only reads the station for the dashboard, so a missing or
+ * miscalibrated station degrades the display and nothing else. Returns null when telemetry is
+ * off, the weather table doesn't exist yet (the weather poller never polled successfully), or
+ * it is empty.
+ */
+export function readLatestWeather(): LatestWeather | null {
+  // Falls back to null when the table is absent (weather poller never ran) or unreadable.
+  return readOrFallback<LatestWeather | null>(null, (handle) => {
+    const row = handle
+      .prepare(
+        'SELECT timestamp, temp_c, solar_wm2, humidity_pct, wind_ms, rain_day_mm FROM weather ORDER BY timestamp DESC LIMIT 1',
+      )
+      .get() as LatestWeather | undefined;
+    return row ?? null;
   });
 }
 
@@ -274,31 +308,24 @@ export function readTrailingLoadProfile(days = 14, minDays = 5): TrailingLoadPro
   });
 }
 
-export interface LatestWeather {
-  timestamp: string;
-  temp_c: number | null;
-  solar_wm2: number | null;
-  humidity_pct: number | null;
-  wind_ms: number | null;
-  rain_day_mm: number | null;
-}
-
 /**
- * Most recent weather-station reading (display-only — see app/components/WeatherCard.tsx).
- * The station's irradiance is NOT wired into the optimizer; the solar forecast comes from
- * Open-Meteo (lib/forecast.ts). This only reads the station for the dashboard, so a missing or
- * miscalibrated station degrades the display and nothing else. Returns null when telemetry is
- * off, the weather table doesn't exist yet (the weather poller never polled successfully), or
- * it is empty.
+ * Every known spot price (öre, excl. VAT) for a 'YYYY-MM' month, one per quarter-hour: from
+ * price_snapshots plus `extra` (the prices just fetched, in case the snapshot write lags).
+ * Spot = the stored sell price minus exportBonusOre for that slot. Later snapshots win on
+ * duplicates. [] off-NUC or when the table is absent, which makes the subsidy credit 0.
  */
-export function readLatestWeather(): LatestWeather | null {
-  // Falls back to null when the table is absent (weather poller never ran) or unreadable.
-  return readOrFallback<LatestWeather | null>(null, (handle) => {
-    const row = handle
-      .prepare(
-        'SELECT timestamp, temp_c, solar_wm2, humidity_pct, wind_ms, rain_day_mm FROM weather ORDER BY timestamp DESC LIMIT 1',
-      )
-      .get() as LatestWeather | undefined;
-    return row ?? null;
+export function readMonthSpotOre(month: string, extra: PriceSlot[] = []): number[] {
+  const bySlot = new Map<string, number>();
+  const add = (slot: PriceSlot) => {
+    if (slot.startTime.startsWith(month)) bySlot.set(slot.startTime, slot.price - exportBonusOre(slot.startTime));
+  };
+  readOrFallback(null, (handle) => {
+    const rows = handle
+      .prepare('SELECT prices_json FROM price_snapshots WHERE date >= ? AND date <= ? ORDER BY date')
+      .all(`${month}-01`, `${month}-31`) as { prices_json: string }[];
+    for (const r of rows) for (const slot of JSON.parse(r.prices_json) as PriceSlot[]) add(slot);
+    return null;
   });
+  for (const slot of extra) add(slot);
+  return [...bySlot.values()];
 }

@@ -1,8 +1,8 @@
 import { cacheLife } from 'next/cache';
-import { VAT_RATE, SUPPLIER_SURCHARGE_ORE, PRICE_ZONE, EXPORT_BONUS_ORE, FETCH_TIMEOUT_MS } from './constants';
+import { VAT_RATE, supplierSurchargeOre, PRICE_ZONE, exportBonusOre, FETCH_TIMEOUT_MS } from './constants';
 
 // Raw Nord Pool day-ahead spot prices per bidding zone (SE3), 15-min resolution, free & no key.
-// Publishes tomorrow ~13:00 CET — reliably, unlike the Mölndal feed it replaced (which lagged by
+// Publishes tomorrow ~13:00 CET — reliably, unlike the supplier's own feed it replaced (which lagged by
 // hours). Per-day URLs: /api/v1/prices/YYYY/MM-DD_<ZONE>.json. Prices are raw spot, excl VAT.
 const PRICES_BASE_URL = 'https://www.elprisetjustnu.se/api/v1/prices';
 
@@ -33,19 +33,28 @@ interface ElprisSlot {
  * Convert an elprisetjustnu slot to our PriceSlot: the tax-inclusive buy price is reconstructed
  * from the raw spot; the sell price is the spot plus the flat grid-export compensation
  * (EXPORT_BONUS_ORE) that the owner actually receives per exported kWh.
+ *
+ * Exported for prices.test.ts — this is where DOMAIN.md's two pricing formulas actually live,
+ * and they were reconstructed by fitting a real supplier invoice (exact fit, 0.00 öre residual
+ * over 96 slots). Every downstream number is denominated in their output, so a change here is
+ * silent and total.
  */
 export function toSlot(p: ElprisSlot): PriceSlot {
   const spot = Math.round(p.SEK_per_kWh * 100 * 100) / 100; // SEK/kWh → öre/kWh (2 dp)
-  const inclTax = Math.round((spot + SUPPLIER_SURCHARGE_ORE) * (1 + VAT_RATE) * 100) / 100;
+  // The påslag in force on the SLOT's own date (contract changes, see SUPPLIER_SURCHARGE_ORE_FROM).
+  const inclTax = Math.round((spot + supplierSurchargeOre(p.time_start)) * (1 + VAT_RATE) * 100) / 100;
   return {
     startTime: p.time_start.slice(0, 19), // drop the "+02:00" offset → naive local (matches app convention)
     endTime: p.time_end.slice(0, 19),
-    price: Math.round((spot + EXPORT_BONUS_ORE) * 100) / 100, // sell = spot + export compensation
+    price: Math.round((spot + exportBonusOre(p.time_start)) * 100) / 100, // sell = spot + nätnytta + supplier bonus in force that day
     priceIncludingTaxAndSurcharge: inclTax,
   };
 }
 
-/** Fetch one Stockholm day of 15-min slots, or null if not published yet (404 before release). */
+/** Fetch one Stockholm day of 15-min slots, or null if not published yet (404 before release).
+ *  Exported for prices.test.ts: "not published yet" and "published but empty" must both come
+ *  back as null rather than as an empty day, since an empty day would be indistinguishable from
+ *  a real 0-öre day downstream. */
 export async function fetchDay(dateStr: string): Promise<PriceSlot[] | null> {
   const url = `${PRICES_BASE_URL}/${dateStr.slice(0, 4)}/${dateStr.slice(5)}_${PRICE_ZONE}.json`;
   const res = await fetch(url, {

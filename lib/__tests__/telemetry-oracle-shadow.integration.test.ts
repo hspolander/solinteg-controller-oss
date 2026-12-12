@@ -39,6 +39,8 @@ function makeRow(date: string, diagnostics: Record<string, unknown>): OracleDayR
     params: {},
     oracleDispatchD: null,
     diagnostics,
+    selfUseTotalOre: null,
+    selfUseEndSocKwh: null,
   };
 }
 

@@ -56,10 +56,11 @@ import {
 } from './optimizer';
 import type { OptimizerSlot, DispatchSlot } from './optimizer';
 import type { PriceSlot } from './prices';
-import { BATTERY_RT_EFF, BATTERY_WEAR_COST_ORE_PER_KWH, SKATT_OVERFÖRING } from './constants';
+import { BATTERY_RT_EFF, BATTERY_WEAR_COST_ORE_PER_KWH, skattOverforingOre } from './constants';
 
 const SLOT_MS = 900_000; // 15 min
 const SLOT_MAX_KWH = Math.min(GRID_KW, BATTERY_MAX_KW) / 4; // 2.75 kWh — same binding cap as the DP
+const ONE_WAY_EFF = Math.sqrt(BATTERY_RT_EFF);
 /** Poller gaps up to this many consecutive empty slots are linearly interpolated; longer runs
  *  are filled with 0 and the day is flagged degraded instead of silently trusted. */
 const MAX_INTERP_SLOTS = 4;
@@ -138,6 +139,11 @@ export interface OracleDayRow {
   regretOre: number | null;
   regretIntradayOre: number | null;
   regretCarryOre: number | null;
+  /** Value of day D had the inverter run its own self-use mode all day (no grid charging, no
+   *  battery export) from the same start SoC — cash − wear + contV(self-use end SoC), the same
+   *  basis as achievedTotalOre, so achieved − selfUse is what the controller added that day. */
+  selfUseTotalOre: number | null;
+  selfUseEndSocKwh: number | null;
   params: Record<string, number | string>;
   oracleDispatchD: DispatchSlot[] | null; // day-D slice of the 48 h oracle trajectory
   /** Shadow score (only when a day-ahead plan was supplied in the inputs; null with a
@@ -308,7 +314,6 @@ export function socSeries(readings: OracleReadingRow[]): { t: number; soc: numbe
 
 // ── Energy-balance closure ──────────────────────────────────────────────────────
 
-const ONE_WAY_EFF = Math.sqrt(BATTERY_RT_EFF);
 /** Below this much window pv there is nothing meaningful to scale — the leftover
  *  (standby-sized) residual stays visible in diagnostics.balance instead. */
 const BALANCE_MIN_PV_KWH = 2;
@@ -319,6 +324,12 @@ const BALANCE_MIN_PV_KWH = 2;
  *  value for a genuinely lossy day) — status stays 'ok', deliberately: see the note in
  *  computeOracleDay's diagnostics.balance. */
 const BALANCE_DERATE_FLOOR = 0.9;
+/** Ceiling on the unmodeled loss booked as constant load (kWh per window hour; 0.125 =
+ *  3 kWh/day). The second closure stage (2026-11-04) exists for dull days, where a
+ *  standby-sized loss (measured 0.1–2.3 kWh/day on Oct 2026's clamped days) is larger than 10%
+ *  of a few kWh of pv. Above this it is broken data again (an inverter network outage once
+ *  left 3.95 kWh unexplained), so the excess stays open and is flagged like the derate clamp. */
+const LOSS_AS_LOAD_MAX_KWH_PER_H = 3 / 24;
 
 export interface WindowBalance {
   pvKwh: number;
@@ -333,10 +344,19 @@ export interface WindowBalance {
   modeledBatteryLossKwh: number;
   unmodeledLossKwh: number | null;
   solarDerate: number;
-  /** Model-unexplained energy the derate did NOT absorb (kWh, ≥ 0). Non-zero means this
-   *  window was scored with an energy balance that does not close, so its regret carries
-   *  that much phantom/missing energy at the day's prices. */
+  /** Model-unexplained energy the derate did NOT absorb (kWh, ≥ 0) — what the second stage
+   *  (lossAsLoadKwh) then books as load, up to its ceiling. */
   unclosedLossKwh: number | null;
+  /** Share of unclosedLossKwh booked as constant extra load spread over the window's slots
+   *  (kWh, ≥ 0). Standby is a load the meters paid for at every slot's price, so the oracle,
+   *  constrained and accounting runs must pay for it too. */
+  lossAsLoadKwh: number;
+  /** unclosedLossKwh exceeded LOSS_AS_LOAD_MAX_KWH_PER_H × window hours; openLossKwh > 0. */
+  lossLoadClamped: boolean;
+  /** What neither stage closed (kWh, ≥ 0). Non-zero means this window was scored with an
+   *  energy balance that does not close, so its regret carries that much phantom energy at
+   *  the day's prices. */
+  openLossKwh: number | null;
   /** The derate wanted to correct more than BALANCE_DERATE_FLOOR allows and was clamped. */
   derateClamped: boolean;
   /** pv below BALANCE_MIN_PV_KWH, so no closure was attempted at all. */
@@ -407,7 +427,8 @@ export function windowEnergyBalance(
       pvKwh, importKwh, loadKwh, exportKwh,
       deltaSocKwh: null, residualKwh: null,
       modeledBatteryLossKwh, unmodeledLossKwh: null, solarDerate: 1,
-      unclosedLossKwh: null, derateClamped: false, closureSkippedLowPv: false,
+      unclosedLossKwh: null, lossAsLoadKwh: 0, lossLoadClamped: false, openLossKwh: null,
+      derateClamped: false, closureSkippedLowPv: false,
     };
   }
 
@@ -425,11 +446,22 @@ export function windowEnergyBalance(
     ? 1
     : Math.max(BALANCE_DERATE_FLOOR, Math.min(1, wantedDerate));
   const derateClamped = !closureSkippedLowPv && wantedDerate < BALANCE_DERATE_FLOOR;
+  const unclosedLossKwh = Math.max(0, Math.max(0, unmodeledLossKwh) - (1 - solarDerate) * pvKwh);
+  // Second stage (2026-11-04): what the derate could not absorb is booked as constant load.
+  // Without it every dull day (pv < 2 kWh, or a standby-sized loss > 10% of pv) handed the
+  // oracle and the accounting run that much free energy: Oct 2026 had 11/27 such days and the
+  // accounting gap drifted from +0.07 to +0.59 kr/day. Pv-proportional first, because on sunny
+  // days the DC→AC conversion loss really does scale with pv; the remainder is standby-shaped.
+  const lossCapKwh = (LOSS_AS_LOAD_MAX_KWH_PER_H * slotCount * SLOT_MS) / 3_600_000;
+  const lossAsLoadKwh = Math.min(unclosedLossKwh, lossCapKwh);
 
   return {
     pvKwh, importKwh, loadKwh, exportKwh,
     deltaSocKwh, residualKwh, modeledBatteryLossKwh, unmodeledLossKwh, solarDerate,
-    unclosedLossKwh: Math.max(0, Math.max(0, unmodeledLossKwh) - (1 - solarDerate) * pvKwh),
+    unclosedLossKwh,
+    lossAsLoadKwh,
+    lossLoadClamped: unclosedLossKwh > lossCapKwh,
+    openLossKwh: unclosedLossKwh - lossAsLoadKwh,
     derateClamped, closureSkippedLowPv,
   };
 }
@@ -480,13 +512,42 @@ export function baselineCashOre(slots: OptimizerSlot[]): number {
   return cash;
 }
 
+// ── Self-use counterfactual ───────────────────────────────────────────────────────────────────
+
+/**
+ * The SoC trajectory the battery would have followed with the inverter in its own self-use
+ * mode (0x101, the controller's fail-safe) and no controller at all: after solar covers the
+ * house, surplus solar charges the battery and any deficit is drawn from it, down to the same
+ * floor the DP respects. It never charges from the grid and never discharges to export. Rate
+ * cap and per-leg efficiency are the DP's own, so evaluateDispatch prices it on the same basis
+ * as the oracle and the achieved trajectory.
+ */
+export function selfUseTrajectory(slots: OptimizerSlot[], startSoc: number): { socAfter: number }[] {
+  const out: { socAfter: number }[] = [];
+  let soc = startSoc;
+  for (const s of slots) {
+    const load = s.consumptionKwh ?? 0;
+    const s2l = Math.min(s.solarKwh, load);
+    const solarRem = s.solarKwh - s2l;
+    const loadRem = load - s2l;
+    if (solarRem > 0) {
+      // Outer max/min: a real start SoC already outside [floor, capacity] is left where it is.
+      soc = Math.max(soc, Math.min(BATTERY_KWH, soc + Math.min(solarRem, SLOT_MAX_KWH) * ONE_WAY_EFF));
+    } else if (loadRem > 0) {
+      soc = Math.min(soc, Math.max(BATTERY_MIN_SOC_KWH, soc - Math.min(loadRem, SLOT_MAX_KWH) / ONE_WAY_EFF));
+    }
+    out.push({ socAfter: soc });
+  }
+  return out;
+}
+
 // ── Day assembly ──────────────────────────────────────────────────────────────────────────────
 
 /** Same buy/sell derivation as economics.ts (priceSlotsToMap) and the live pipeline. */
 export function toOptimizerSlots(priceSlots: PriceSlot[], actuals: SlotActuals): OptimizerSlot[] {
   return priceSlots.map((p, i) => ({
     startTime: p.startTime,
-    buyPrice: p.priceIncludingTaxAndSurcharge + SKATT_OVERFÖRING,
+    buyPrice: p.priceIncludingTaxAndSurcharge + skattOverforingOre(p.startTime),
     sellPrice: p.price,
     solarKwh: actuals.solarKwh[i],
     consumptionKwh: actuals.loadKwh[i],
@@ -518,7 +579,7 @@ export function computeOracleDay(inputs: OracleDayInputs): OracleDayRow {
     rtEff: BATTERY_RT_EFF,
     wearOrePerKwh: Math.round(BATTERY_WEAR_COST_ORE_PER_KWH * 1000) / 1000,
     slotMaxKwh: SLOT_MAX_KWH,
-    skattOverforing: SKATT_OVERFÖRING,
+    skattOverforing: skattOverforingOre(date),
     windowHours: ((nD + priceSlotsCont.length) * SLOT_MS) / 3_600_000,
     pvDerate: 1,
   };
@@ -538,6 +599,13 @@ export function computeOracleDay(inputs: OracleDayInputs): OracleDayRow {
   if (balD.solarDerate !== 1) actualsD.solarKwh = actualsD.solarKwh.map((s) => s * balD.solarDerate);
   if (balCont.solarDerate !== 1) actualsCont.solarKwh = actualsCont.solarKwh.map((s) => s * balCont.solarDerate);
   params.pvDerate = Math.round(balD.solarDerate * 10000) / 10000;
+  // ...and book whatever the derate could not absorb as constant load (second stage).
+  const addLoad = (a: SlotActuals, kwh: number) => {
+    if (kwh > 0 && a.loadKwh.length) a.loadKwh = a.loadKwh.map((l) => l + kwh / a.loadKwh.length);
+  };
+  addLoad(actualsD, balD.lossAsLoadKwh);
+  addLoad(actualsCont, balCont.lossAsLoadKwh);
+  params.lossAsLoadKwh = round3(balD.lossAsLoadKwh);
 
   const slotsD = toOptimizerSlots(priceSlotsD, actualsD);
   const baselineNetOre = baselineCashOre(slotsD);
@@ -585,6 +653,8 @@ export function computeOracleDay(inputs: OracleDayInputs): OracleDayRow {
       regretOre: null,
       regretIntradayOre: null,
       regretCarryOre: null,
+      selfUseTotalOre: null,
+      selfUseEndSocKwh: null,
       oracleDispatchD: null,
     };
   }
@@ -601,6 +671,15 @@ export function computeOracleDay(inputs: OracleDayInputs): OracleDayRow {
   // Continuation value of the SoC the system ACTUALLY handed to D+1.
   const contDispatch = optimizeDispatch(slotsCont, endSoc.soc);
   const achievedContinuationOre = evaluateDispatch(slotsCont, contDispatch, endSoc.soc).valueOre;
+
+  // Self-use counterfactual: same start SoC, same physics, and the same continuation credit for
+  // whatever SoC it hands to D+1 — so a self-use day that ends full isn't scored as poorer than
+  // one that sold the energy, any more than the achieved side is.
+  const selfUse = selfUseTrajectory(slotsD, startSoc.soc);
+  const selfUseEndSoc = selfUse.length ? selfUse[selfUse.length - 1].socAfter : startSoc.soc;
+  const selfUseTotalOre =
+    evaluateDispatch(slotsD, selfUse, startSoc.soc).valueOre +
+    evaluateDispatch(slotsCont, optimizeDispatch(slotsCont, selfUseEndSoc), selfUseEndSoc).valueOre;
 
   // Achieved wear on the DP's own basis (Σ|ΔSoC| across day-D slot boundaries), so the wear
   // term subtracts identically on both sides. Boundary SoC gaps carry the last known value
@@ -706,10 +785,17 @@ export function computeOracleDay(inputs: OracleDayInputs): OracleDayRow {
     // install-specific and not worth guessing at. Filter on these before quoting a low-pv
     // day's regret — solarDerate alone can't tell you, since 0.9 is also a legal value for a
     // genuinely lossy day.
+    // unclosedLossKwh is booked as load (lossAsLoadKwh) up to a 3 kWh/day ceiling; openLossKwh
+    // is what is STILL unclosed and is the number to filter on.
     unclosedLossKwh: balD.unclosedLossKwh === null ? null : round3(balD.unclosedLossKwh),
+    lossAsLoadKwh: round3(balD.lossAsLoadKwh),
+    lossLoadClamped: balD.lossLoadClamped,
+    openLossKwh: balD.openLossKwh === null ? null : round3(balD.openLossKwh),
     derateClamped: balD.derateClamped,
     closureSkippedLowPv: balD.closureSkippedLowPv,
     unclosedLossContKwh: balCont.unclosedLossKwh === null ? null : round3(balCont.unclosedLossKwh),
+    lossAsLoadContKwh: round3(balCont.lossAsLoadKwh),
+    openLossContKwh: balCont.openLossKwh === null ? null : round3(balCont.openLossKwh),
   };
 
   // Model-vs-meter accounting gap — the answer to "can the oracle confirmation-bias itself?".
@@ -759,6 +845,8 @@ export function computeOracleDay(inputs: OracleDayInputs): OracleDayRow {
     regretOre: round1(regretOre),
     regretIntradayOre: regretIntradayOre !== null ? round1(regretIntradayOre) : null,
     regretCarryOre: regretCarryOre !== null ? round1(regretCarryOre) : null,
+    selfUseTotalOre: round1(selfUseTotalOre),
+    selfUseEndSocKwh: round3(selfUseEndSoc),
     oracleDispatchD: dispatch48.slice(0, nD),
     shadowDayAhead,
   };

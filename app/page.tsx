@@ -8,6 +8,7 @@ import {
   readRecentControlActions,
   readControlActionsForDay,
   readRecentOracleDays,
+  readOracleMonths,
   readLatestWeather,
 } from '@/lib/telemetry';
 import { buildDispatchCardData } from '@/lib/dispatch-card';
@@ -17,7 +18,7 @@ import { fetchCurrentHourGhiForecast, fetchDailyMeanTemp } from '@/lib/forecast'
 import { buildActualSocByTime } from '@/lib/chart-utils';
 import { buildActualFlowsByTime } from '@/lib/actual-flows';
 import { summarize, stockholmDateOf } from '@/lib/economics';
-import { BATTERY_KWH, SKATT_OVERFÖRING, BATTERY_MIN_SOC_KWH } from '@/lib/constants';
+import { BATTERY_KWH, BATTERY_MIN_SOC_KWH, skattOverforingEnvOverride } from '@/lib/constants';
 import AppShell from '@/app/components/AppShell';
 import EarningsCard from '@/app/components/EarningsCard';
 import LiveInverterPanel from '@/app/components/LiveInverterPanel';
@@ -29,8 +30,11 @@ import type { ActualSlotFlows } from '@/lib/actual-flows';
 import type { WeatherCardData } from '@/lib/weather-card';
 
 export default async function Home() {
-  const { data, solarProfiles, solarForecast, dispatchSchedule, startSoc, socIsLive, inverterData } =
+  const { data, solarProfiles, solarForecast, solarForecastFromDisk, dispatchSchedule, startSoc, socIsLive, inverterData } =
     await producePlan();
+  // After producePlan: it calls connection(), and reading the clock before that fails the
+  // prerender under cacheComponents (see CLAUDE.md, "The build is not redundant").
+  const renderedAt = new Date().toISOString();
 
   // Earnings, computed from logged telemetry (best-effort; empty until the poller has data).
   // readDailyEconomics caches fully elapsed days, so this only scans today's readings.
@@ -105,7 +109,7 @@ export default async function Home() {
   try {
     const today = stockholmDateOf(new Date().toISOString());
     const [ghiForecast, meanTemps] = await Promise.all([
-      fetchCurrentHourGhiForecast().catch(() => null),
+      fetchCurrentHourGhiForecast(new Date()),
       fetchDailyMeanTemp().catch(() => ({}) as Record<string, number>),
     ]);
     weatherData = buildWeatherCardData(readLatestWeather(), ghiForecast, meanTemps[today] ?? null, new Date());
@@ -114,7 +118,7 @@ export default async function Home() {
   }
 
   return (
-    <AppShell>
+    <AppShell renderedAt={renderedAt}>
       {/* 2026-07-03 v5 layout: same 2 rows × 3 columns as v4. Batterihälsa no longer exists as
           its own card — merged into PowerFlowCard/Systemstatus (see that component) — so
           columns 1-2/row 2 now hold only Elhandel, alone, full width, as a plain direct grid
@@ -133,6 +137,7 @@ export default async function Home() {
             data={data}
             solarProfiles={solarProfiles}
             solarForecast={solarForecast}
+            solarForecastFromDisk={solarForecastFromDisk}
             dispatchSchedule={dispatchSchedule}
             pastDispatchSlots={pastDispatchSlots}
             startSocKwh={startSoc}
@@ -141,7 +146,7 @@ export default async function Home() {
             actualFlowsByTime={actualFlowsByTime}
             interventionsByTime={interventionsByTime}
             batteryKwh={BATTERY_KWH}
-            skattOverforing={SKATT_OVERFÖRING}
+            skattOverforing={skattOverforingEnvOverride()}
             batteryFloorKwh={BATTERY_MIN_SOC_KWH}
           />
         ) : (
@@ -156,7 +161,7 @@ export default async function Home() {
           </section>
         )}
         <LiveInverterPanel initialData={inverterData} initialDispatchData={dispatchData} />
-        <EarningsCard summary={earnings} />
+        <EarningsCard summary={earnings} facitMonths={readOracleMonths()} />
         <OracleCard data={oracleData} />
         {/* Row 4: Väder, full width, display-only — see WeatherCard.tsx. */}
         <WeatherCard data={weatherData} />

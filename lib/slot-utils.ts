@@ -16,12 +16,15 @@ export function stockholmUtcOffset(month: number): number {
 /**
  * kWh produced in one 15-min slot, with forecast taking priority over static profile.
  * Returns both the value and the source so callers can label the data correctly.
+ * forecastFromDisk: the forecast is the last-good copy from disk (lib/solar-forecast-cache.ts),
+ * so forecast-backed slots are tagged 'stale' — same numbers, weaker provenance.
  */
 export function slotSolarKwh(
   startTime: string,
   forecast: Record<string, number[]> | null | undefined,
   profiles: Record<number, number[]>,
-): { kwh: number; source: 'forecast' | 'typical' } {
+  forecastFromDisk = false,
+): { kwh: number; source: 'forecast' | 'stale' | 'typical' } {
   const date = startTime.slice(0, 10);
   const month = parseInt(startTime.slice(5, 7), 10);
   const hour = parseInt(startTime.slice(11, 13), 10);
@@ -32,7 +35,7 @@ export function slotSolarKwh(
   // A missing value (NaN/null from a partial response) falls back like an absent date, and is
   // tagged 'typical' so the plan says so.
   if (typeof forecastKwh === 'number' && Number.isFinite(forecastKwh)) {
-    return { kwh: forecastKwh, source: 'forecast' };
+    return { kwh: forecastKwh, source: forecastFromDisk ? 'stale' : 'forecast' };
   }
 
   const utcHour = (hour - stockholmUtcOffset(month) + 24) % 24;

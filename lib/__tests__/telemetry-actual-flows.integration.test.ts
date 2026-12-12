@@ -72,6 +72,30 @@ describe('readTodayFlowRows', () => {
   });
 });
 
+describe('today readers on the DST fall-back day', () => {
+  // 2026-10-25: Stockholm midnight is 2026-10-24T22:00Z (still CEST), but "now" after 03:00 is
+  // CET. Building midnight with NOW's offset gave 23:00Z and dropped the day's first hour from
+  // the chart's actual SoC and flows.
+  beforeAll(() => {
+    const db = new DatabaseSync(DB_PATH);
+    const ins = db.prepare(
+      'INSERT INTO readings (timestamp, soc_pct, pv_w, house_load_w, battery_w) VALUES (?, ?, ?, ?, ?)',
+    );
+    ins.run('2026-10-24T21:30:00.000Z', 40, 0, 400, 0); // 23:30 on the 24th: yesterday
+    ins.run('2026-10-24T22:30:00.000Z', 41, 0, 400, 0); // 00:30 on the 25th: today
+    db.close();
+  });
+  const now = new Date('2026-10-25T12:00:00Z');
+
+  it('readTodayFlowRows starts at the real Stockholm midnight', () => {
+    expect(telemetry.readTodayFlowRows(now).map((r) => r.timestamp)).toEqual(['2026-10-24T22:30:00.000Z']);
+  });
+
+  it('readTodaySocHistory starts at the real Stockholm midnight', () => {
+    expect(telemetry.readTodaySocHistory(now).map((r) => r.timestamp)).toEqual(['2026-10-24T22:30:00.000Z']);
+  });
+});
+
 describe('readControlActionsForDay', () => {
   it('dedupes non-applied outcomes per slot_time and excludes applied rows', () => {
     const out = telemetry.readControlActionsForDay('2026-06-28');

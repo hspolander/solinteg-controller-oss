@@ -19,26 +19,81 @@ function numEnv(name: string, fallback: number): number {
 
 // ---- Pricing ----
 
-/** Flat buy-side charge: skatt & överföringsavgift (öre/kWh). Never applied to sell prices.
- *  Env: SKATT_OVERFORING_ORE (a national tax + a DSO-specific grid fee, lumped together for
- *  simplicity — see the value's own history if re-measuring for a different grid area). */
+/** Buy-side charge before the first dated step below: skatt & överföringsavgift (öre/kWh, incl.
+ *  VAT). Never applied to sell prices. Env: SKATT_OVERFORING_ORE (a national tax + a DSO-specific
+ *  grid fee, lumped together); an explicit env value overrides every date (flat).
+ *  2026: energiskatt 36.0 × 1.25 = 45.00 + Ellevio överföring 26.00 = 71.00. */
 export const SKATT_OVERFÖRING = numEnv('SKATT_OVERFORING_ORE', 71);
+
+/**
+ * Dated steps of the same charge, keyed on the SLOT's own date (naive Stockholm-local
+ * 'YYYY-MM-DD'), like SUPPLIER_SURCHARGE_ORE_FROM. Dated rather than one constant because it is
+ * added when a price is READ (economics, oracle, chart): changing a single constant re-costed
+ * every kWh ever imported. Both parts usually move on 1 January.
+ */
+export const SKATT_OVERFORING_ORE_FROM: ReadonlyArray<readonly [string, number]> = [
+  // Energiskatt 36.2 (SFS 2026:1859, decided 2026-11-05) × 1.25 = 45.25, plus Ellevio's
+  // överföringsavgift 27.20 incl. VAT (all säkring tariffs, from 2027-01-01).
+  ['2027-01-01', 72.45],
+];
+
+/** Skatt & överföring (öre/kWh incl. VAT) for a slot starting at this naive Stockholm-local time
+ *  (or a bare 'YYYY-MM-DD'). */
+export function skattOverforingOre(startTime: string): number {
+  const env = process.env.SKATT_OVERFORING_ORE;
+  if (env !== undefined && env !== '') return SKATT_OVERFÖRING;
+  const day = startTime.slice(0, 10);
+  let ore = SKATT_OVERFÖRING;
+  for (const [from, value] of SKATT_OVERFORING_ORE_FROM) if (day >= from) ore = value;
+  return ore;
+}
+
+/** The flat SKATT_OVERFORING_ORE env override, or null when unset (the dated table applies).
+ *  For server components to hand to client code, which cannot see the env (lib/chart-utils.ts). */
+export function skattOverforingEnvOverride(): number | null {
+  const env = process.env.SKATT_OVERFORING_ORE;
+  return env !== undefined && env !== '' ? SKATT_OVERFÖRING : null;
+}
 
 /** Swedish VAT (moms) on the energy price. Env: VAT_RATE. */
 export const VAT_RATE = numEnv('VAT_RATE', 0.25);
 
 /**
- * Supplier surcharge added to the raw spot BEFORE VAT (öre/kWh) — Mölndal's påslag + elcertifikat.
- * Measured 2026-07-01 by fitting Mölndal's priceIncludingTaxAndSurcharge against Nord Pool SE3 spot:
- * `priceInclTax = (spot + 11.5) × 1.25`, exact to 0.00 öre across all 96 slots. The app fetches raw
- * spot from elprisetjustnu.se rather than Mölndal's own (unreliable) API, but this doesn't affect
- * the calibration: spot is a standardized Nord Pool SE3 value, identical regardless of which API
- * relays it, and the owner's actual supplier contract is still Mölndal Energi (confirmed 2026-07-02
- * — only the price-fetch source changed, not the contract). Re-measure only if the Mölndal contract
- * itself changes (different surcharge/elcertifikat terms), or set SUPPLIER_SURCHARGE_ORE for a
- * different supplier's own påslag+elcertifikat.
+ * Supplier add-on per kWh BEFORE VAT (öre/kWh): everything the supplier charges per kWh on top of
+ * spot, read line by line from the owner's contracts (all quarter-hour priced):
+ *  - Supplier A, first contract to 2026-10-31: rörlig kostnad 6.02 + påslag 6.00 − rabatt 6.00 =
+ *    **6.02** (this default).
+ *  - Supplier A, renewed contract 2026-11-01..11-22: 6.02 + 6.00 − 5.00 = 7.02.
+ *  - Supplier B (quarter-hour spot contract) from 2026-11-23: rörliga kostnader 3.75 (reset
+ *    monthly) + påslag 7.00 at 100% rabatt for 12 months = 3.75, then 10.75.
+ * The dated steps are in SUPPLIER_SURCHARGE_ORE_FROM below.
+ * Lesson from the reference deployment: read the full contract line by line (rörlig kostnad +
+ * påslag − rabatt), never one quoted number — a fitted 11.5 and a misread 1.0 were both live once.
+ * Monthly/annual fees are per month or year, not per kWh, so they never affect dispatch.
+ * Set SUPPLIER_SURCHARGE_ORE for a different supplier.
  */
-export const SUPPLIER_SURCHARGE_ORE = numEnv('SUPPLIER_SURCHARGE_ORE', 11.5);
+export const SUPPLIER_SURCHARGE_ORE = numEnv('SUPPLIER_SURCHARGE_ORE', 6.02);
+
+/**
+ * Contract changes by the effective date of the SLOT (naive Stockholm-local 'YYYY-MM-DD'), öre/kWh
+ * before VAT; each applies from its date on. An explicit SUPPLIER_SURCHARGE_ORE env value overrides
+ * every date. "Rörliga kostnader" move monthly at both suppliers: check them on the invoices.
+ */
+export const SUPPLIER_SURCHARGE_ORE_FROM: ReadonlyArray<readonly [string, number]> = [
+  ['2026-11-01', 7.02], // supplier A renewed: rabatt påslag −5.00 (was −6.00)
+  ['2026-11-23', 3.75], // supplier B: rörliga kostnader only, påslag 100% rabatt for 12 months
+  ['2027-11-23', 10.75], // supplier B after the rabatt: 3.75 + 7.00 påslag
+];
+
+/** The supplier påslag (öre/kWh before VAT) for a slot starting at this naive Stockholm-local time. */
+export function supplierSurchargeOre(startTime: string): number {
+  const env = process.env.SUPPLIER_SURCHARGE_ORE;
+  if (env !== undefined && env !== '') return SUPPLIER_SURCHARGE_ORE;
+  const day = startTime.slice(0, 10);
+  let ore = SUPPLIER_SURCHARGE_ORE;
+  for (const [from, value] of SUPPLIER_SURCHARGE_ORE_FROM) if (day >= from) ore = value;
+  return ore;
+}
 
 /**
  * Per-kWh compensation received for exporting to the grid, ON TOP OF the raw spot price
@@ -48,6 +103,31 @@ export const SUPPLIER_SURCHARGE_ORE = numEnv('SUPPLIER_SURCHARGE_ORE', 11.5);
  * grid companies pay 0 or a %-based bonus instead of a flat rate — this formula assumes flat).
  */
 export const EXPORT_BONUS_ORE = numEnv('EXPORT_BONUS_ORE', 5.1);
+
+/**
+ * The SUPPLIER's own payment per exported kWh on top of spot (öre/kWh; no VAT on a private
+ * micro-producer's sale), dated by the slot like SUPPLIER_SURCHARGE_ORE_FROM; 0 before the first
+ * entry (supplier A paid spot, assumed). Supplier B from 2026-11-23: quarter-hour spot after a
+ * deduction for the month's trading costs + påslag 10.00 öre for 12 months. The trading-cost
+ * deduction is NOT stated in the offer, so it isn't modelled: read it off the first producer
+ * statement and subtract it here.
+ */
+export const SUPPLIER_EXPORT_BONUS_ORE_FROM: ReadonlyArray<readonly [string, number]> = [
+  ['2026-11-23', 10.0], // supplier B production påslag, 12 months
+  ['2027-11-23', 0], // påslag period ends
+];
+
+/** Total per-kWh payment on top of spot for an export in this slot: Ellevio's nätnytta plus the
+ *  supplier's own production bonus in force that day. An explicit EXPORT_BONUS_ORE env value
+ *  overrides every date (flat). */
+export function exportBonusOre(startTime: string): number {
+  const env = process.env.EXPORT_BONUS_ORE;
+  if (env !== undefined && env !== '') return EXPORT_BONUS_ORE;
+  const day = startTime.slice(0, 10);
+  let supplier = 0;
+  for (const [from, value] of SUPPLIER_EXPORT_BONUS_ORE_FROM) if (day >= from) supplier = value;
+  return EXPORT_BONUS_ORE + supplier;
+}
 
 /** Bidding zone for spot prices — Gothenburg is in SE3. Env: PRICE_ZONE, any of SE1-SE4 (the
  *  elprisetjustnu.se feed already serves all four the same way; nothing else needs to change to
@@ -75,7 +155,14 @@ export const PRICE_ZONE: PriceZone =
 // themselves silently drifting apart.
 export const BATTERY_KWH = numEnv('SOLINTEG_BATTERY_KWH', 25.6); // usable capacity (kWh)
 export const BATTERY_MAX_KW = numEnv('SOLINTEG_BATTERY_MAX_W', 15360) / 1000; // max charge/discharge rate (kW) — env is in W, Python's native unit
-export const BATTERY_RT_EFF = numEnv('SOLINTEG_BATTERY_RT_EFF', 0.96); // round-trip efficiency (datasheet: ≥96%)
+// Round-trip efficiency (datasheet: ≥96%). Measured 0.939 on this site (2026-07..10, incl. standby),
+// but planning with the measured value replayed slightly WORSE in every season (2026-10-07, see
+// winter-policy-replay.ts's header) — 0.96 offsets the plan's other conservative biases. Kept on purpose.
+export const BATTERY_RT_EFF = numEnv('SOLINTEG_BATTERY_RT_EFF', 0.96);
+// The measured round trip itself — used where the battery's REAL losses are what counts: the
+// energy-tax refund bookkeeping (Skatteverket refunds nothing for storage losses), same value as
+// scripts/tools/battery-tax-refund.py's ETA_RT.
+export const MEASURED_RT_EFF = 0.939;
 
 const SOC_FLOOR_PCT = numEnv('SOLINTEG_SOC_FLOOR_PCT', 8);
 export const BATTERY_MIN_SOC_KWH = BATTERY_KWH * (SOC_FLOOR_PCT / 100); // operational floor (2.048 kWh at 8%)
@@ -155,13 +242,14 @@ export const MAX_DEFERRAL_SACRIFICE_ORE = numEnv('SOLINTEG_DEFERRAL_MAX_SACRIFIC
  * risk, not take any thin positive edge. Winter nights (no future solar) scale to zero, so
  * genuine overnight arbitrage is untouched; a modest-solar shoulder day scales in between.
  * Sized so the 2026-07-19 incident is killed: ratio was 6.0/7.6 ≈ 0.79 → ≈16 öre premium
- * vs the trade's ~11-15 öre post-cost margin. 20 is a placed estimate, not a fit — your own
- * forecast-vs-actual telemetry (optimizer_runs inputs_json vs actual readings) is the data
- * to refit it from once a few weeks of solar-forecast error distribution exist. Like the
+ * vs the trade's ~11-15 öre post-cost margin. 20 was a placed estimate, not a fit. On the
+ * reference deployment a refit (a replay of ~two years of archived forecasts plus live
+ * forecast-vs-actual fits) put it at 10: cheaper than 20 in every season, with a thinner bad-day
+ * tail than going lower. Refit yours from your own forecast-vs-actual telemetry. Like the
  * deferral bias and LOAD_FORECAST_MARGIN, planning-only: never in logged inputs or the
  * hindsight oracle. Env: SOLINTEG_SOLAR_RISK_PREMIUM_ORE.
  */
-export const SOLAR_RISK_PREMIUM_ORE_PER_KWH = numEnv('SOLINTEG_SOLAR_RISK_PREMIUM_ORE', 20);
+export const SOLAR_RISK_PREMIUM_ORE_PER_KWH = numEnv('SOLINTEG_SOLAR_RISK_PREMIUM_ORE', 10);
 
 /**
  * Survival form of the solar-risk premium (optimizeDispatch's opts.solarRiskSurvival): charge
@@ -211,7 +299,7 @@ export const DEFERRAL_UNTIL_NEEDED = (process.env.SOLINTEG_DEFERRAL_UNTIL_NEEDED
  * earn nothing (the refund did not exist). Outside Sweden, without a refund claim, or if the
  * rule is ever repealed, set SOLINTEG_REFUND_CREDIT=0.
  */
-export const ENERGY_TAX_REFUND_ORE_BY_YEAR: Record<number, number> = { 2026: 36.0 };
+export const ENERGY_TAX_REFUND_ORE_BY_YEAR: Record<number, number> = { 2026: 36.0, 2027: 36.2 }; // 2027: SFS 2026:1859
 
 /**
  * Refund-aware planning (optimizeDispatch's opts.refundCreditOre): the plan prices grid
@@ -228,6 +316,48 @@ export const ENERGY_TAX_REFUND_ORE_BY_YEAR: Record<number, number> = { 2026: 36.
  * to disable.
  */
 export const REFUND_CREDIT_ENABLED = (process.env.SOLINTEG_REFUND_CREDIT ?? '1') === '1';
+
+/**
+ * Högkostnadsskydd for el (consumer support, 2026): Försäkringskassan pays back
+ * CONSUMER_SUBSIDY_SHARE × (the elområde's monthly average spot − CONSUMER_SUBSIDY_THRESHOLD_ORE)
+ * per kWh BOUGHT from the grid (never per kWh sold), in months whose average exceeds the
+ * threshold. Planning-only (lib/consumer-subsidy.ts, applied in lib/plan.ts; never in logged
+ * inputs or the oracle): the planner sees a lower buy price in that month, so it sells more battery
+ * energy into peaks when that pays. Off unless SOLINTEG_CONSUMER_SUBSIDY_MONTH names the month
+ * ('2026-12'); slots outside it are never credited, so it switches itself off at month end.
+ * Opt-in rather than a kill switch (unlike the surcharges above): an empty month means off.
+ *
+ * The credited buy prices reach the whole optimizer call, so the deferral guard's sacrifice check
+ * and the refund keep/reject comparison also score plans with the credit counted as cash. That is
+ * deliberate: the credit is an expected payment, and scoring at uncredited prices would make the
+ * refund comparison reject exactly the extra cycling the credit exists to allow. The logged inputs
+ * and the oracle keep TRUE prices.
+ *
+ * There is no per-day cap on cycling (the DP has no throughput constraint). What bounds it is the
+ * cautious projection (ASSUMED_REST below), the MAX_ORE ceiling, and the wear cost every leg pays.
+ * UNRESOLVED (2026-12): whether "förbrukade kilowattimmar" is gross grid withdrawal or net of
+ * export (if net, the extra round trips are a small loss), and whether Försäkringskassan treats
+ * cycling as abuse. Check both before turning it on.
+ */
+export function consumerSubsidyMonth(): string {
+  // Read per call, not at module load, so a test can set it per case without re-importing.
+  return process.env.SOLINTEG_CONSUMER_SUBSIDY_MONTH ?? '';
+}
+export const CONSUMER_SUBSIDY_THRESHOLD_ORE = 150;
+export const CONSUMER_SUBSIDY_SHARE = 0.9;
+/** What the month's not-yet-published slots are ASSUMED to average (öre spot). Kept below the
+ *  threshold (an env value at or above it is clamped to threshold − 1), so the credit only grows as
+ *  the real average gets locked in: with 10 of 31 days known at 183 öre it projects 140 (no
+ *  credit); 24 of 31 days at 185 projects 170 (18 öre). */
+export const CONSUMER_SUBSIDY_ASSUMED_REST_ORE = Math.min(
+  numEnv('SOLINTEG_CONSUMER_SUBSIDY_REST_ORE', 120),
+  CONSUMER_SUBSIDY_THRESHOLD_ORE - 1,
+);
+/** Ceiling on the credit (öre/kWh): caps how much cheaper a grid kWh can look, whatever the
+ *  projection says. It limits the incentive to cycle, not the amount of cycling. 0 turns it off. */
+export const CONSUMER_SUBSIDY_MAX_ORE = numEnv('SOLINTEG_CONSUMER_SUBSIDY_MAX_ORE', 50);
+/** Quarter-hour slots in a normal (non-DST-change) day. */
+export const SLOTS_PER_DAY = 96;
 
 /** The refund (öre/kWh) an export starting at this naive Stockholm-local slot time earns: that
  *  year's rate, else the latest earlier year's (carried forward), else 0 before the refund began. */

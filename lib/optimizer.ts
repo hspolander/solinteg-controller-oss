@@ -32,8 +32,8 @@ export type Action = 'charge' | 'discharge' | 'idle' | 'hold';
 
 export interface OptimizerSlot {
   startTime: string;
-  buyPrice: number; // öre/kWh — priceIncludingTaxAndSurcharge + 71 öre tax/transfer
-  sellPrice: number; // öre/kWh — price received per exported kWh: spot + EXPORT_BONUS_ORE (grid benefit), see DOMAIN.md
+  buyPrice: number; // öre/kWh — priceIncludingTaxAndSurcharge + skattOverforingOre(startTime)
+  sellPrice: number; // öre/kWh — price received per exported kWh: spot + EXPORT_BONUS_ORE (nätnytta), see DOMAIN.md
   solarKwh: number; // expected solar production for this 15-min slot
   consumptionKwh?: number; // expected household load for this 15-min slot (optional; defaults to 0)
   // Provenance tags, informational only — the DP never reads these, they exist purely so
@@ -63,6 +63,12 @@ export interface DispatchSlot {
   batteryToLoadKwh: number; // battery energy covering house load — default self-use behaviour
   loadFromGridKwh: number; // house load left for the grid to cover
   socAfter: number; // battery SoC in kWh after slot completes
+  // Energy-tax refund attribution (refund-aware planning only, see refundAttribution): on a
+  // buy, the grid kWh of this charge the plan sells back later with the refund; on a sell, the
+  // exported kWh that earn it and the refund in öre. Absent when zero or when the refund is off.
+  refundChargeKwh?: number;
+  refundExportKwh?: number;
+  refundOre?: number;
 }
 
 interface Flows {
@@ -211,6 +217,8 @@ export function optimizeDispatch(
     deferralUntilNeeded?: boolean;
     holdEnabled?: boolean;
     refundCreditOre?: (startTime: string) => number;
+    terminalValueOrePerKwh?: number;
+    terminalValueMaxKwh?: number;
   },
 ): DispatchSlot[] {
   const refundOre = opts?.refundCreditOre;
@@ -219,14 +227,23 @@ export function optimizeDispatch(
   // so solar-origin sales are never rewarded. The DP has no origin state, so the credited plan
   // may still over-promise (sell energy that was never grid-charged); scoring both plans on
   // true cash plus the refund each would really earn catches that, and the plain plan wins
-  // ties.
+  // ties. Whichever wins carries its per-slot refund attribution for the chart.
   const credit = slots.map((s) => (s.solarKwh < SURVIVAL_SOLAR_SLOT_KWH ? refundOre(s.startTime) : 0));
+  return withRefundAttribution(chooseRefundPlan(slots, startSoc, credit, opts), credit, startSoc);
+}
+
+function chooseRefundPlan(
+  slots: OptimizerSlot[],
+  startSoc: number,
+  credit: number[],
+  opts: Parameters<typeof planWithDeferralGuard>[2],
+): DispatchSlot[] {
   const plain = planWithDeferralGuard(slots, startSoc, opts);
   if (credit.every((c) => c <= 0)) return plain;
   const creditedSlots = slots.map((s, i) => (credit[i] > 0 ? { ...s, sellPrice: s.sellPrice + credit[i] } : s));
   const credited = planWithDeferralGuard(creditedSlots, startSoc, opts);
   const score = (d: DispatchSlot[]) =>
-    evaluateDispatch(slots, d, startSoc).valueOre + refundEarnedOre(d, credit, startSoc);
+    evaluateDispatch(slots, d, startSoc).valueOre + refundEarnedOre(d, credit, startSoc) + terminalCreditOre(d, opts);
   return score(credited) > score(plain) + 1e-6 ? credited : plain;
 }
 
@@ -239,19 +256,71 @@ export function optimizeDispatch(
  * unknown), and only exports in credited slots (`creditOre[i] > 0`) earn anything.
  */
 export function refundEarnedOre(dispatch: DispatchSlot[], creditOre: number[], startSoc: number): number {
-  let pool = 0; // stored kWh of grid origin
-  let ore = 0;
+  return refundAttribution(dispatch, creditOre, startSoc).reduce((sum, a) => sum + a.ore, 0);
+}
+
+/**
+ * refundEarnedOre's bookkeeping per slot, for the chart: the grid-origin pool is kept as
+ * first-in-first-out lots so each refunded export can be traced back to the buys it came from
+ * (the pool's cap trims the oldest lots first). Per slot: chargeKwh = grid kWh bought here that
+ * a credited export later sells back; exportKwh/ore = what this slot's export earns.
+ */
+export function refundAttribution(
+  dispatch: DispatchSlot[],
+  creditOre: number[],
+  startSoc: number,
+): { chargeKwh: number; exportKwh: number; ore: number }[] {
+  const out = dispatch.map(() => ({ chargeKwh: 0, exportKwh: 0, ore: 0 }));
+  const lots: { i: number; kwh: number }[] = []; // stored kWh of grid origin, oldest first
+  const take = (kwh: number, onTake?: (from: number, kwh: number) => void) => {
+    while (kwh > 1e-12 && lots.length > 0) {
+      const n = Math.min(kwh, lots[0].kwh);
+      onTake?.(lots[0].i, n);
+      lots[0].kwh -= n;
+      kwh -= n;
+      if (lots[0].kwh <= 1e-12) lots.shift();
+    }
+  };
   for (let i = 0; i < dispatch.length; i++) {
     const d = dispatch[i];
-    pool += d.gridToBatteryKwh * ONE_WAY_EFF;
+    if (d.gridToBatteryKwh > 0) lots.push({ i, kwh: d.gridToBatteryKwh * ONE_WAY_EFF });
     if (d.batteryToGridKwh > 0) {
-      const drawn = Math.min(pool, d.batteryToGridKwh / ONE_WAY_EFF);
-      pool -= drawn;
-      ore += drawn * ONE_WAY_EFF * creditOre[i];
+      take(d.batteryToGridKwh / ONE_WAY_EFF, (from, kwh) => {
+        if (creditOre[i] <= 0) return;
+        out[i].exportKwh += kwh * ONE_WAY_EFF;
+        out[i].ore += kwh * ONE_WAY_EFF * creditOre[i];
+        out[from].chargeKwh += kwh / ONE_WAY_EFF;
+      });
     }
-    pool = Math.min(pool, Math.max(0, d.socAfter - Math.min(MIN_SOC_KWH, startSoc)));
+    const pool = lots.reduce((sum, l) => sum + l.kwh, 0);
+    take(pool - Math.max(0, d.socAfter - Math.min(MIN_SOC_KWH, startSoc)));
   }
-  return ore;
+  return out;
+}
+
+function withRefundAttribution(dispatch: DispatchSlot[], creditOre: number[], startSoc: number): DispatchSlot[] {
+  const att = refundAttribution(dispatch, creditOre, startSoc);
+  const r2 = (x: number) => Math.round(x * 100) / 100;
+  return dispatch.map((d, i) => {
+    const { chargeKwh, exportKwh, ore } = att[i];
+    if (chargeKwh < 0.005 && exportKwh < 0.005) return d;
+    return {
+      ...d,
+      ...(chargeKwh >= 0.005 ? { refundChargeKwh: r2(chargeKwh) } : {}),
+      ...(exportKwh >= 0.005 ? { refundExportKwh: r2(exportKwh), refundOre: r2(ore) } : {}),
+    };
+  });
+}
+
+/** The terminal-value credit a plan's end SoC earns (see dpCore), so the plan-choosing guards
+ *  compare like with like. 0 when no terminal value is set — the live comparisons unchanged. */
+function terminalCreditOre(
+  d: DispatchSlot[],
+  opts?: { terminalValueOrePerKwh?: number; terminalValueMaxKwh?: number },
+): number {
+  const rate = opts?.terminalValueOrePerKwh ?? 0;
+  if (rate <= 0 || d.length === 0) return 0;
+  return rate * Math.min(opts?.terminalValueMaxKwh ?? Infinity, Math.max(0, d[d.length - 1].socAfter - MIN_SOC_KWH));
 }
 
 function planWithDeferralGuard(
@@ -267,9 +336,10 @@ function planWithDeferralGuard(
     const undeferred = dpCore(slots, startSoc, { ...opts, deferralRateOrePerKwhHour: 0 });
     const deferred = dpCore(slots, startSoc, opts);
     const cap = opts?.maxDeferralSacrificeOre ?? MAX_DEFERRAL_SACRIFICE_ORE;
+    const tv = (d: DispatchSlot[]) => terminalCreditOre(d, opts);
     const sacrifice =
-      evaluateDispatch(slots, undeferred, startSoc).valueOre -
-      evaluateDispatch(slots, deferred, startSoc).valueOre;
+      evaluateDispatch(slots, undeferred, startSoc).valueOre + tv(undeferred) -
+      evaluateDispatch(slots, deferred, startSoc).valueOre - tv(deferred);
     return sacrifice <= cap ? deferred : undeferred;
   }
   return dpCore(slots, startSoc, opts);
@@ -291,6 +361,8 @@ function dpCore(
     solarRiskSurvival?: boolean;
     deferralUntilNeeded?: boolean;
     holdEnabled?: boolean;
+    terminalValueOrePerKwh?: number;
+    terminalValueMaxKwh?: number;
   },
 ): DispatchSlot[] {
   const n = slots.length;
@@ -408,6 +480,14 @@ function dpCore(
 
   // Backward pass: costToGo[level] = min öre cost from the next slot onward at that SoC level.
   let costToGo = new Float64Array(SOC_LEVELS); // terminal value 0
+  // Optional terminal value (EXPERIMENT, 2026-11-02, replay-only — nothing live sets it): credit
+  // each kWh held above the floor at the horizon end, up to terminalValueMaxKwh. Models "energy
+  // carried past a horizon that ends before tomorrow's prices are known is worth something".
+  const tvRate = opts?.terminalValueOrePerKwh ?? 0;
+  if (tvRate > 0 && opts?.endSoc === undefined) {
+    const tvMax = opts?.terminalValueMaxKwh ?? Infinity;
+    for (let i = 0; i < SOC_LEVELS; i++) costToGo[i] = -tvRate * Math.min(tvMax, Math.max(0, socOf(i) - MIN_SOC_KWH));
+  }
   if (opts?.endSoc !== undefined) {
     // Terminal constraint: only the target's own grid level may end the horizon (Infinity
     // elsewhere propagates backward and prunes every path that misses it). Exactly ONE level,

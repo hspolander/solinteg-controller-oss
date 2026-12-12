@@ -59,6 +59,7 @@ vi.mock('../telemetry', () => ({
   logOptimizerRun: vi.fn(),
   readTrailingLoadProfile: vi.fn(),
   readLoggedPriceDay: vi.fn(() => null),
+  readMonthSpotOre: vi.fn(() => []),
 }));
 
 import { fetchPricesUncached, currentSlotIndexInPrices } from '../prices';
@@ -69,7 +70,7 @@ import { vetSolarForecast } from '../solar-forecast-check';
 import { buildSolarProfiles, buildOptimizerSlots } from '../pipeline';
 import { optimizeDispatch } from '../optimizer';
 import { readLiveInverterData, socKwhOrDefault } from '../inverter';
-import { logPriceSnapshot, logOptimizerRun, readTrailingLoadProfile } from '../telemetry';
+import { logPriceSnapshot, logOptimizerRun, readTrailingLoadProfile, readMonthSpotOre } from '../telemetry';
 import {
   LOAD_FORECAST_MARGIN,
   DEFERRAL_RATE_ORE_PER_KWH_HOUR,
@@ -150,6 +151,24 @@ beforeEach(() => {
   vi.mocked(readTrailingLoadProfile).mockReset().mockReturnValue(LIVE_LOAD);
   vi.mocked(logPriceSnapshot).mockReset();
   vi.mocked(logOptimizerRun).mockReset();
+});
+
+describe('producePlan — högkostnadsskydd credit', () => {
+  it('feeds the optimizer cheaper buys in the named month but logs the TRUE prices', async () => {
+    process.env.SOLINTEG_CONSUMER_SUBSIDY_MONTH = '2026-01';
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      // The whole month known at 250 öre spot -> credit min(50, 0.9 x 100) = 50 öre.
+      vi.mocked(readMonthSpotOre).mockReturnValue(Array(31 * 96).fill(250));
+      await producePlan();
+      const planned = vi.mocked(optimizeDispatch).mock.calls[0][0];
+      expect(planned.map((s) => s.buyPrice)).toEqual(ALL_SLOTS.map((s) => s.buyPrice - 50));
+      expect(vi.mocked(logOptimizerRun).mock.calls[0][3]).toEqual(ALL_SLOTS);
+    } finally {
+      delete process.env.SOLINTEG_CONSUMER_SUBSIDY_MONTH;
+      log.mockRestore();
+    }
+  });
 });
 
 describe('producePlan — happy path wiring', () => {

@@ -2,6 +2,7 @@
 
 import { interventionLabel, isBandDivergent } from '@/lib/chart-utils';
 import type { ActionBand, BandActualSummary, ChartPoint } from '@/lib/chart-utils';
+import { REFUND_MARK } from './ChartBands';
 
 /**
  * The hover detail panel — plain HTML positioned over the SVG, not SVG itself, so it can use
@@ -19,6 +20,13 @@ import type { ActionBand, BandActualSummary, ChartPoint } from '@/lib/chart-util
 // data rather than two parallel JSX branches so the two can't drift (they had already diverged
 // once in wording). 'hold' has no quantity of its own: it is the ABSENCE of a battery flow, so
 // it is deliberately absent here.
+// 'stale' = the last-good forecast from disk, used while both live sources are down.
+const SOLAR_LABEL: Record<ChartPoint['solarSource'], string> = {
+  forecast: 'Sol (prognos)',
+  stale: 'Sol (äldre prognos)',
+  typical: 'Sol (typisk)',
+};
+
 const DECISION_ROWS = {
   buy: { color: 'var(--color-charge-band)', noun: 'Laddning', field: 'gridToBatteryKwh' },
   sell: { color: 'var(--color-sell-band)', noun: 'Försäljning', field: 'batteryToGridKwh' },
@@ -108,7 +116,7 @@ export default function ChartTooltip({
       <TooltipRow color="var(--color-sell)" label="Sälj" value={`${point.sell.toFixed(1)} öre/kWh`} />
       <TooltipRow
         color="var(--color-solar)"
-        label={point.solarSource === 'forecast' ? 'Sol (prognos)' : 'Sol (typisk)'}
+        label={SOLAR_LABEL[point.solarSource]}
         value={`${point.solarKwh.toFixed(2)} kWh`}
       />
 
@@ -119,6 +127,22 @@ export default function ChartTooltip({
         <>
           <TooltipRow color={rows.color} label={`${rows.noun} (denna kvart)`} value={`${rows.plannedSlotKwh.toFixed(1)} kWh`} />
           {band && <TooltipRow color={rows.color} label={`${rows.noun} (hela zonen)`} value={`${band.kwh.toFixed(1)} kWh`} />}
+          {/* energy-tax refund (refund-aware planning): which part of this buy is sold back with
+              the refund, or which part of this sell earns it (DispatchSlot.refund*) */}
+          {point.decision === 'buy' && (point.refundChargeKwh ?? 0) > 0 && (
+            <TooltipRow
+              color="var(--econ-green)"
+              label={`${REFUND_MARK} Säljs åter m. skatteåterbet.`}
+              value={`${point.refundChargeKwh!.toFixed(1)} kWh${band ? ` (zon ${band.refundKwh.toFixed(1)})` : ''}`}
+            />
+          )}
+          {point.decision === 'sell' && (point.refundExportKwh ?? 0) > 0 && (
+            <TooltipRow
+              color="var(--econ-green)"
+              label={`${REFUND_MARK} Skatteåterbetalning`}
+              value={`${point.refundExportKwh!.toFixed(1)} kWh · ${(point.refundOre! / 100).toFixed(2)} kr${band ? ` (zon ${(band.refundOre / 100).toFixed(2)} kr)` : ''}`}
+            />
+          )}
           {point.actual && (
             <TooltipRow
               color={rows.color}

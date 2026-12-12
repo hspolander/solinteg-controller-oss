@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import { cacheLife } from 'next/cache';
 import {
   stockholmParts,
   stockholmToUtc,
@@ -6,6 +7,7 @@ import {
   currentSlotIndexInPrices,
   toSlot,
   fetchDay,
+  fetchPrices,
   fetchPricesUncached,
   validateDay,
   stockholmMidnightUtc,
@@ -30,7 +32,18 @@ function fullDay(date: string, sek: number | ((i: number) => number) = 0.5) {
   }
   return out;
 }
-import { EXPORT_BONUS_ORE, SUPPLIER_SURCHARGE_ORE, VAT_RATE } from '../constants';
+import {
+  EXPORT_BONUS_ORE,
+  SUPPLIER_SURCHARGE_ORE,
+  VAT_RATE,
+  supplierSurchargeOre,
+  skattOverforingOre,
+  exportBonusOre,
+} from '../constants';
+
+// cacheLife() only does anything inside Next's request/cache scope, but its ARGUMENTS are the
+// whole subject of the fetchPrices suite below — mocking it is what makes them assertable.
+vi.mock('next/cache', () => ({ cacheLife: vi.fn() }));
 
 // ─── stockholmParts ───────────────────────────────────────────────────────────
 
@@ -128,6 +141,14 @@ describe('computeMaxAge', () => {
     const parts = stockholmParts(now);
     const maxAge = computeMaxAge(false, now, parts);
     expect(maxAge).toBe(3 * 60);
+  });
+
+  it('caps the post-release re-check well under the 2 min replan debounce it feeds', () => {
+    // The awaiting_tomorrow trigger (dispatch_loop.py, REPLAN_DEBOUNCE_S = 120) is only useful if
+    // a re-ask can actually reach the feed reasonably soon. Guards against quietly widening this
+    // back out to something that makes the trigger a no-op again.
+    const parts = stockholmParts(new Date('2026-06-15T13:00:00Z'));
+    expect(computeMaxAge(false, new Date('2026-06-15T13:00:00Z'), parts)).toBeLessThanOrEqual(5 * 60);
   });
 
   it('never returns less than 60 seconds', () => {
@@ -232,7 +253,9 @@ describe('toSlot', () => {
   });
 
   it('reconstructs the buy price as (spot + surcharge) x (1 + VAT)', () => {
-    expect(slot(0.85).priceIncludingTaxAndSurcharge).toBeCloseTo((85 + SUPPLIER_SURCHARGE_ORE) * (1 + VAT_RATE), 2);
+    // toSlot rounds to 2 dp, so compare against the same rounding (115.025 → 115.03 at 7.02).
+    const expected = Math.round((85 + SUPPLIER_SURCHARGE_ORE) * (1 + VAT_RATE) * 100) / 100;
+    expect(slot(0.85).priceIncludingTaxAndSurcharge).toBeCloseTo(expected, 2);
   });
 
   it('never puts VAT or the surcharge on the sell price', () => {
@@ -248,6 +271,44 @@ describe('toSlot', () => {
     const s = slot(-0.15);
     expect(s.price).toBeCloseTo(-15 + EXPORT_BONUS_ORE, 2);
     expect(s.priceIncludingTaxAndSurcharge).toBeCloseTo((-15 + SUPPLIER_SURCHARGE_ORE) * (1 + VAT_RATE), 2);
+  });
+
+  it("follows the owner's supplier contracts, keyed on each slot's own date", () => {
+    // Supplier A (to 2026-10-31) 6.02; renewed (11-01..11-22) 7.02; supplier B from 11-23:
+    // rörliga kostnader 3.75 + 0 påslag for 12 months, then +7.00 → 10.75. A price fetched a day
+    // early keeps its own day's contract.
+    const at = (start: string) =>
+      toSlot({ SEK_per_kWh: 1.0, time_start: start, time_end: start } as Parameters<typeof toSlot>[0]);
+    const buy = (addOn: number) => Math.round((100 + addOn) * 1.25 * 100) / 100;
+    expect(at('2026-10-31T23:45:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(6.02), 2);
+    expect(at('2026-11-01T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(7.02), 2);
+    expect(at('2026-11-22T23:45:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(7.02), 2);
+    expect(at('2026-11-23T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(3.75), 2);
+    expect(at('2027-11-23T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(10.75), 2);
+    expect(supplierSurchargeOre('2026-08-09T14:00:00')).toBe(6.02);
+  });
+
+  it('dates skatt & överföring by the slot, 71 through 2026 and 72.45 from 2027; an env value is flat', () => {
+    expect(skattOverforingOre('2026-12-31T23:45:00')).toBe(71);
+    expect(skattOverforingOre('2027-01-01T00:00:00')).toBe(72.45);
+    expect(skattOverforingOre('2027-01-01')).toBe(72.45); // a bare date works too (oracle params)
+    vi.stubEnv('SKATT_OVERFORING_ORE', '71');
+    try {
+      expect(skattOverforingOre('2027-06-01T12:00:00')).toBe(71);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('adds the supplier export bonus to the sell price only while it applies (supplier B, 12 months)', () => {
+    // Sell = spot + Ellevio nätnytta 5.10, plus supplier B's production påslag 10.00 from
+    // 2026-11-23 for 12 months. No VAT on either side of a private micro-producer's sale.
+    const at = (start: string) =>
+      toSlot({ SEK_per_kWh: 1.0, time_start: start, time_end: start } as Parameters<typeof toSlot>[0]);
+    expect(at('2026-11-22T23:45:00+01:00').price).toBeCloseTo(100 + 5.1, 2);
+    expect(at('2026-11-23T00:00:00+01:00').price).toBeCloseTo(100 + 5.1 + 10.0, 2);
+    expect(at('2027-11-23T00:00:00+01:00').price).toBeCloseTo(100 + 5.1, 2);
+    expect(exportBonusOre('2026-08-09T14:00:00')).toBe(EXPORT_BONUS_ORE);
   });
 
   it('handles a zero spot price', () => {
@@ -294,6 +355,18 @@ describe('fetchDay', () => {
     expect(slots![1].price).toBeCloseTo(60 + EXPORT_BONUS_ORE, 2);
   });
 
+  // 2026-11-11 review: a malformed day must behave like "not published" (today -> no plan,
+  // dispatch idles; tomorrow -> hasTomorrow false), never reach the optimizer.
+  it('returns null for a truncated day', async () => {
+    vi.stubGlobal('fetch', ok(fullDay('2026-08-09').slice(0, 95)));
+    await expect(fetchDay('2026-08-09')).resolves.toBeNull();
+  });
+
+  it('returns null for a day with a non-finite price', async () => {
+    vi.stubGlobal('fetch', ok(fullDay('2026-08-09', (i) => (i === 40 ? (null as unknown as number) : 0.5))));
+    await expect(fetchDay('2026-08-09')).resolves.toBeNull();
+  });
+
   it('returns null on 404 — tomorrow before the ~13:00 release', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
     await expect(fetchDay('2026-08-10')).resolves.toBeNull();
@@ -309,18 +382,6 @@ describe('fetchDay', () => {
     // optimizer would happily arbitrage against. Null makes the caller fail loudly instead.
     vi.stubGlobal('fetch', ok([]));
     await expect(fetchDay('2026-08-10')).resolves.toBeNull();
-  });
-
-  // 2026-11-11 review: a malformed day must behave like "not published" (today -> no plan,
-  // dispatch idles; tomorrow -> hasTomorrow false), never reach the optimizer.
-  it('returns null for a truncated day', async () => {
-    vi.stubGlobal('fetch', ok(fullDay('2026-08-09').slice(0, 95)));
-    await expect(fetchDay('2026-08-09')).resolves.toBeNull();
-  });
-
-  it('returns null for a day with a non-finite price', async () => {
-    vi.stubGlobal('fetch', ok(fullDay('2026-08-09', (i) => (i === 40 ? (null as unknown as number) : 0.5))));
-    await expect(fetchDay('2026-08-09')).resolves.toBeNull();
   });
 
   it('returns null when the body is not an array', async () => {
@@ -371,6 +432,66 @@ describe('validateDay', () => {
     const dup = fullDay('2026-08-09');
     dup[50] = { ...dup[49] };
     expect(validateDay(dup, '2026-08-09')).toMatch(/slot 50/);
+  });
+});
+
+// ─── fetchPrices — the cache window that decides how long a stale horizon is served ──────────
+
+describe('fetchPrices cache lifetime', () => {
+  // Pinned: fetchPrices reads new Date() to pick which two days to fetch, so the feed stub below
+  // has to know which dates to answer for. 11:30 UTC = 13:30 Stockholm — inside the day-ahead
+  // release window, which is exactly where the 2026-08-19 flip-flop lived.
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-08-19T11:30:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.mocked(cacheLife).mockClear();
+  });
+
+  const day = (date: string) => fullDay(date);
+
+  /** Today always resolves; tomorrow 404s before the release and resolves after it. */
+  const feed = (withTomorrow: boolean) =>
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('08-19')) return new Response(JSON.stringify(day('2026-08-19')), { status: 200 });
+      if (url.includes('08-20') && withTomorrow) {
+        return new Response(JSON.stringify(day('2026-08-20')), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }));
+
+  const lifetime = () =>
+    // Through `unknown`: since next 16.4 the mocked signature's first overload takes a profile
+    // name (string), but prices.ts passes the object form, which is what this reads back.
+    vi.mocked(cacheLife).mock.calls[0][0] as unknown as { revalidate: number; expire: number };
+
+  it('never lets expire outrun revalidate — no stale-while-revalidate window', async () => {
+    // THE 2026-08-19 REGRESSION. expire was revalidate * 2, so for a whole second window after
+    // maxAge elapsed Next kept serving the pre-release entry it had already superseded: the
+    // dashboard flip-flopped between "Imorgons priser ej tillgängliga ännu" and the real chart,
+    // and each stale render published another has_tomorrow=0 optimizer_runs row for
+    // dispatch_loop.py's load_latest_plan to act on. maxAge means "seconds until this answer can
+    // be wrong", so serving it past maxAge is serving a known-wrong answer.
+    feed(false);
+    const data = await fetchPrices();
+    expect(data.hasTomorrow).toBe(false);
+    const { revalidate, expire } = lifetime();
+    expect(revalidate).toBe(3 * 60);
+    expect(expire - revalidate).toBeLessThanOrEqual(1);
+  });
+
+  it('holds the same no-stale-window invariant once tomorrow HAS been released', async () => {
+    // The released-horizon branch caches until Stockholm midnight, where the same doubling used
+    // to let a finished day be served for hours into the next one.
+    feed(true);
+    const data = await fetchPrices();
+    expect(data.hasTomorrow).toBe(true);
+    const { revalidate, expire } = lifetime();
+    expect(expire - revalidate).toBeLessThanOrEqual(1);
   });
 });
 

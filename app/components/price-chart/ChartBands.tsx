@@ -18,6 +18,10 @@ const BAND_COLOR: Record<BandKind, string> = {
   hold: 'var(--color-hold-band)',
 };
 export const BAND_LABEL: Record<BandKind, string> = { buy: 'Ladda', sell: 'Sälj', hold: 'Sparar' };
+// Suffix on a buy/sell pill whose zone involves the energy-tax refund (ActionBand.refundKwh):
+// a buy the plan sells back with the refund, or a sell that earns it. Explained in the legend.
+export const REFUND_MARK = '↩';
+const REFUND_MARK_MIN_KWH = 0.1;
 // Hold zones ("the plan is deliberately NOT using the battery") are context, not action —
 // drawn fainter and without the leading edge bar so buy/sell decisions stay dominant.
 const BAND_FILL_PCT: Record<BandKind, number> = { buy: 11, sell: 11, hold: 6 };
@@ -74,7 +78,8 @@ export function DecisionBands({ frame, bands }: { frame: ChartFrame; bands: Acti
         // gap or a zone still partly in the future must never flag a false ⚠.
         const actualSummary = !isHold ? sumActualForBand(band, chartData, timeIndex) : null;
         const divergent = actualSummary != null && isBandDivergent(band.kwh, actualSummary);
-        const label = divergent ? `${BAND_LABEL[band.kind]} ⚠` : BAND_LABEL[band.kind];
+        const refund = !isHold && band.refundKwh >= REFUND_MARK_MIN_KWH ? ` ${REFUND_MARK}` : '';
+        const label = `${BAND_LABEL[band.kind]}${refund}${divergent ? ' ⚠' : ''}`;
         const labelW = label.length * 6.4 + 14;
         return (
           <g key={i}>

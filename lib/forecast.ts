@@ -95,6 +95,65 @@ function ghiToSlotKwh(ghi: unknown, cal: number): number {
     : NaN;
 }
 
+// Display-only: the forecast GHI (W/m², raw — no calibration/array conversion) for the CURRENT
+// Stockholm hour, so app/components/WeatherCard.tsx can show it next to a weather station's live
+// reading in matching units. Shares nothing with fetchSolarForecast but the URL, so a display bug
+// here can't affect dispatch. Returns null on fetch failure or when the hour isn't in the
+// response, never throws — the card degrades to the live reading alone.
+//
+// Only the hourly series is cached (a failed fetch throws, which is not cached); the hour is
+// picked per request from `now`. Picking it inside the cached function would show whichever
+// hour was current when the cache entry was filled, for up to its 8 h lifetime.
+export async function fetchCurrentHourGhiForecast(now: Date = new Date()): Promise<number | null> {
+  try {
+    const byHour = await fetchHourlyGhi();
+    const parts = stockholmHourFmt.formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+    const hour = get('hour') === '24' ? '00' : get('hour');
+    return byHour[`${get('year')}-${get('month')}-${get('day')} ${hour}`] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const stockholmHourFmt = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Stockholm',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  hour12: false,
+});
+
+// Raw GHI (W/m²) keyed "YYYY-MM-DD HH" by the Stockholm hour each value DESCRIBES. Open-Meteo
+// labels an interval by its END, so an hourly label moves back one hour and a 15-min label back
+// 15 minutes (then the hour's four values are averaged). Missing/non-numeric values are left out.
+async function fetchHourlyGhi(): Promise<Record<string, number>> {
+  'use cache';
+  cacheLife({ revalidate: 3600, expire: 8 * 3600 });
+
+  const res = await fetch(FORECAST_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`Open Meteo fetch failed: ${res.status}`);
+  const data = await res.json();
+  const series = data.hourly?.time ? data.hourly : data.minutely_15;
+  const stepMin = data.hourly?.time ? 60 : 15;
+  const times: string[] = series?.time ?? [];
+  const values: unknown[] = series?.shortwave_radiation ?? [];
+  const sums: Record<string, { sum: number; n: number }> = {};
+  for (let i = 0; i < times.length; i++) {
+    const v = values[i];
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    // Naive local labels: shift as if UTC, which is pure arithmetic on the label.
+    const start = new Date(Date.parse(`${times[i]}:00Z`) - stepMin * 60_000).toISOString();
+    const key = `${start.slice(0, 10)} ${start.slice(11, 13)}`;
+    (sums[key] ??= { sum: 0, n: 0 }).sum += v;
+    sums[key].n++;
+  }
+  const byHour: Record<string, number> = {};
+  for (const [k, { sum, n }] of Object.entries(sums)) byHour[k] = sum / n;
+  return byHour;
+}
+
 // Returns date → forecast daily mean outdoor temperature (°C), for today and tomorrow.
 // Drives the weather-aware load model (see lib/load.ts). Same Open-Meteo endpoint,
 // daily aggregation; cached on the same 1 h / 8 h schedule as the solar forecast.
@@ -115,72 +174,3 @@ export async function fetchDailyMeanTemp(): Promise<Record<string, number>> {
   return result;
 }
 
-/**
- * The forecast GHI (W/m²) for the CURRENT Stockholm hour — for the Väder card, which shows it
- * next to the live station reading so forecast error is visible at a glance. Display-only:
- * planning uses fetchSolarForecast() above, never this.
- *
- * Handles both response shapes FORECAST_URL can produce. With SOLAR_FORECAST_MODEL set (the
- * default) Open-Meteo returns `hourly`; with it cleared it returns `minutely_15`, and reading
- * only `hourly` would leave this silently null for anyone on the default blend. Both label
- * intervals by their END, so the same shift-back-one-interval alignment as fetchSolarForecast
- * applies; the 15-min variant averages the four intervals inside the hour.
- *
- * Returns null on any failure — the card renders the live reading alone.
- */
-export async function fetchCurrentHourGhiForecast(): Promise<number | null> {
-  'use cache';
-  cacheLife({ revalidate: 3600, expire: 8 * 3600 });
-
-  try {
-    const res = await fetch(FORECAST_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!res.ok) return null;
-    const data = await res.json();
-
-    const parts = new Intl.DateTimeFormat('sv-SE', {
-      timeZone: 'Europe/Stockholm',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      hour12: false,
-    }).formatToParts(new Date());
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
-    const currentDate = `${get('year')}-${get('month')}-${get('day')}`;
-    const currentHour = get('hour') === '24' ? 0 : parseInt(get('hour'), 10);
-
-    if (data.hourly?.time) {
-      const times: string[] = data.hourly.time;
-      const values: number[] = data.hourly.shortwave_radiation;
-      for (let i = 0; i < times.length; i++) {
-        const labelHour = parseInt(times[i].slice(11, 13), 10);
-        if (labelHour === 0) continue; // belongs to the previous day's 23:00
-        if (times[i].slice(0, 10) === currentDate && labelHour - 1 === currentHour) {
-          return values[i] ?? null;
-        }
-      }
-      return null;
-    }
-
-    if (data.minutely_15?.time) {
-      const times: string[] = data.minutely_15.time;
-      const values: number[] = data.minutely_15.shortwave_radiation;
-      const inHour: number[] = [];
-      for (let i = 0; i < times.length; i++) {
-        // Shift back one 15-min interval so the label refers to the interval it covers.
-        const t = new Date(`${times[i]}:00`).getTime() - 15 * 60_000;
-        const d = new Date(t);
-        const label = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        if (label === currentDate && d.getHours() === currentHour && typeof values[i] === 'number') {
-          inHour.push(values[i]);
-        }
-      }
-      if (inHour.length === 0) return null;
-      return inHour.reduce((a, b) => a + b, 0) / inHour.length;
-    }
-
-    return null;
-  } catch {
-    return null;
-  }
-}
