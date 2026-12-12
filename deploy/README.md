@@ -117,11 +117,17 @@ Three more timer-triggered services, none of them long-running:
 sudo cp deploy/solinteg-watchdog.service      deploy/solinteg-watchdog.timer \
         deploy/solinteg-healthcheck.service   deploy/solinteg-healthcheck.timer \
         deploy/solinteg-heartbeat-ping.service deploy/solinteg-heartbeat-ping.timer \
+        deploy/solinteg-unit-failed@.service \
         /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now solinteg-watchdog.timer solinteg-healthcheck.timer \
         solinteg-heartbeat-ping.timer
 ```
+
+`solinteg-unit-failed@.service` needs no enabling: the watchdog and healthcheck units name it
+in `OnFailure=`, so systemd starts it when one of them exits non-zero, and it pushes
+"<unit> failed" at most every 4 h per unit. Without it a monitor that crashes on every run is
+silent. To test the push once: `sudo systemctl start solinteg-unit-failed@test.service`.
 
 **solinteg-watchdog** (every 2 min) is the safety-critical one: if `dispatch_loop.py`'s
 heartbeat goes stale while control is armed, it connects to the inverter directly and

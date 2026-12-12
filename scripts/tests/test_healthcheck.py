@@ -449,6 +449,76 @@ class AlertStateMachineTests(unittest.TestCase):
         self.assertNotIn("control_errors", state)
         self.assertEqual(self.sent, [])
 
+    def test_a_failed_push_is_retried_next_run_not_parked_for_the_cooldown(self):
+        """last_alert used to be stamped whether or not ntfy accepted the push, so
+        a failed push muted the issue for 4 h (7 days for weather_stale)."""
+        with mock.patch.object(hc.notify, "send", return_value=False):
+            state = self.run_main([self.ISSUE])
+        self.assertIsNone(state["control_errors"]["last_alert"])
+        state = self.run_main([self.ISSUE])  # push works again
+        self.assertEqual(len(self.sent), 1)
+        self.assertIsNotNone(state["control_errors"]["last_alert"])
+
+
+CHECK_FUNCTIONS = ("check_poller_stale", "check_inverter_dhcp", "check_weather_stale",
+                   "check_todays_plan",
+                   "check_solar_source_degraded", "check_solar_cache_write_broken",
+                   "check_control_errors", "check_meter_phase_dead", "check_soc_collapse",
+                   "check_disk_space", "check_unit_file_drift")
+
+
+class CheckCrashTests(unittest.TestCase):
+    """One raising check used to take the whole run down with no push,
+    and an unopenable telemetry.db returned 1 silently. Both must now alert."""
+
+    def setUp(self):
+        for fn in CHECK_FUNCTIONS:
+            p = mock.patch.object(hc, fn, return_value=None)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def boom(self, fn, exc=RuntimeError("bad row")):
+        p = mock.patch.object(hc, fn, side_effect=exc)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_one_crashing_check_becomes_its_own_issue_and_the_rest_still_run(self):
+        self.boom("check_todays_plan")
+        hc.check_disk_space.return_value = ("disk_low", 4, "t", "m")
+        issues = hc.run_checks(None, NOW)
+        keys = [i[0] for i in issues]
+        self.assertIn("disk_low", keys)  # a check AFTER the crash still ran
+        self.assertIn("check_crashed:todays_plan", keys)
+        crash = next(i for i in issues if i[0] == "check_crashed:todays_plan")
+        self.assertEqual(crash[1], hc.notify.PRIORITY_HIGH)
+        self.assertEqual(crash[4], "RuntimeError")
+
+    def test_several_crashes_merge_into_one_push(self):
+        """An unreadable DB makes most checks raise at once: one push, not a dozen."""
+        for fn in ("check_poller_stale", "check_todays_plan", "check_soc_collapse"):
+            self.boom(fn, sqlite3.DatabaseError("database disk image is malformed"))
+        issues = hc.run_checks(None, NOW)
+        self.assertEqual([i[0] for i in issues], ["check_crashed"])
+        self.assertIn("poller_stale, todays_plan, soc_collapse", issues[0][3])
+        self.assertEqual(issues[0][4], "DatabaseError")
+
+    def test_an_unopenable_db_pushes_instead_of_exiting_silently(self):
+        tmp = tempfile.mkdtemp()
+        sent = []
+        patches = [
+            mock.patch.object(hc, "STATE_PATH", os.path.join(tmp, "state.json")),
+            mock.patch.object(hc, "DB_PATH", os.path.join(tmp, "missing", "telemetry.db")),
+            mock.patch.object(hc, "check_weather_fallback_dead", return_value=None),
+            mock.patch.object(hc.notify, "send",
+                              side_effect=lambda t, m, **kw: sent.append(t) or True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertEqual(hc.main(), 0)
+        self.assertEqual(sent, ["Solinteg: telemetry.db unreadable"])
+        self.assertIn("db_unreadable", hc.load_state())
+
 
 class SolarSourceDegradedTests(unittest.TestCase):
     """check_solar_source_degraded — is the plan still made from real weather?

@@ -1013,22 +1013,48 @@ def probe_conditions_ready(con: sqlite3.Connection, now: datetime):
             f"script's docstring first.")
 
 
+def guarded(name: str, fn):
+    """Run one check; a check that raises becomes its own HIGH issue instead of taking the
+    whole run down. The checks used to run as one list, so a single bad row or schema surprise
+    in any check silenced every alert for as long as it lasted. Fingerprinted on the exception
+    type, so a different crash re-alerts inside the cooldown."""
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 — the point is to survive any check's failure
+        log.exception("check %s crashed", name)
+        return (f"check_crashed:{name}", notify.PRIORITY_HIGH,
+                f"Solinteg: healthcheck {name} crashed",
+                f"{type(exc).__name__}: {str(exc)[:300]}. The other checks still ran; this one "
+                f"is not watching anything until it is fixed (journalctl -u solinteg-healthcheck).",
+                type(exc).__name__)
+
+
 def run_checks(con: sqlite3.Connection, now: datetime):
     today = stockholm_date(now)
     checks = [
-        check_poller_stale(con, now),
-        check_inverter_dhcp(),
-        check_weather_stale(con, now),
-        check_todays_plan(con, today, now),
-        check_solar_source_degraded(con, now),
-        check_solar_cache_write_broken(con, now),
-        check_control_errors(con, now),
-        check_meter_phase_dead(con, now),
-        check_soc_collapse(con, now),
-        check_disk_space(),
-        check_unit_file_drift(),
+        ("poller_stale", lambda: check_poller_stale(con, now)),
+        ("inverter_dhcp", check_inverter_dhcp),
+        ("weather_stale", lambda: check_weather_stale(con, now)),
+        ("todays_plan", lambda: check_todays_plan(con, today, now)),
+        ("solar_source_degraded", lambda: check_solar_source_degraded(con, now)),
+        ("solar_cache_write_broken", lambda: check_solar_cache_write_broken(con, now)),
+        ("control_errors", lambda: check_control_errors(con, now)),
+        ("meter_phase_dead", lambda: check_meter_phase_dead(con, now)),
+        ("soc_collapse", lambda: check_soc_collapse(con, now)),
+        ("disk_space", check_disk_space),
+        ("unit_file_drift", check_unit_file_drift),
     ]
-    return [c for c in checks if c is not None]
+    results = [c for c in (guarded(name, fn) for name, fn in checks) if c is not None]
+    crashed = [c for c in results if c[0].startswith("check_crashed:")]
+    if len(crashed) <= 1:
+        return results
+    # Several at once usually share one cause (an unreadable DB): one push, not a dozen.
+    names = [c[0].split(":", 1)[1] for c in crashed]
+    merged = ("check_crashed", notify.PRIORITY_HIGH,
+              f"Solinteg: {len(crashed)} healthchecks crashed",
+              f"{', '.join(names)}. First: {crashed[0][3]}",
+              "+".join(sorted({c[4] for c in crashed})))
+    return [c for c in results if c not in crashed] + [merged]
 
 
 def load_state() -> dict:
@@ -1077,28 +1103,38 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     now = datetime.now(UTC)
 
+    state = load_state()
+
     try:
         con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
         con.execute("PRAGMA busy_timeout=5000")
     except sqlite3.Error as exc:
+        # Used to `return 1` with no push: every check depends on this file, so this is the
+        # case where silence costs the most. Goes through the normal dedup.
         log.error("cannot open telemetry.db read-only: %s", exc)
-        return 1
+        con = None
+        issues = [("db_unreadable", notify.PRIORITY_HIGH, "Solinteg: telemetry.db unreadable",
+                   f"The healthcheck cannot open {DB_PATH} read-only ({exc}), so none of its "
+                   f"checks ran.")]
+        oneshots = []
 
-    state = load_state()
-
-    try:
-        issues = run_checks(con, now)
-        oneshots = [n for n in (oracle_review_ready(con),
-                                probe_conditions_ready(con, now))
-                    if n is not None]
-    finally:
-        con.close()
+    if con is not None:
+        try:
+            issues = run_checks(con, now)
+            oneshots = [n for n in (guarded("oracle_review_ready", lambda: oracle_review_ready(con)),
+                                    guarded("probe_conditions_ready", lambda: probe_conditions_ready(con, now)))
+                        if n is not None]
+            # guarded() turns a crash into a 5-tuple issue; one-shots are 3-tuples.
+            issues += [n for n in oneshots if len(n) == 5]
+            oneshots = [n for n in oneshots if len(n) == 3]
+        finally:
+            con.close()
 
     # Not part of run_checks(): this one reads no telemetry at all — it generates its own
     # signal — so it needs the state file both to rate-limit itself and to remember the last
     # verdict across the runs it does not probe on. Hence load_state() moving above the DB
     # checks, which is also why it is passed the same dict the alerting loop below consumes.
-    fallback = check_weather_fallback_dead(state, now)
+    fallback = guarded("weather_fallback_dead", lambda: check_weather_fallback_dead(state, now))
     if fallback is not None:
         issues.append(fallback)
 
@@ -1112,15 +1148,17 @@ def main() -> int:
         seen_keys.add(key)
         prior = state.get(key)
         alert, reason = should_alert(prior, fingerprint, now)
+        delivered = False
         if alert:
-            notify.send(title, message, priority=severity)
-            log.warning("%s (%s): %s", key, reason, message)
+            delivered = notify.send(title, message, priority=severity)
+            log.warning("%s (%s%s): %s", key, reason, "" if delivered else ", push FAILED", message)
         else:
             log.info("%s still present (suppressed, %s)", key, reason)
         # last_seen advances either way — it is what the resolve sweep below measures quiet
-        # time against, and a suppressed run is still an occurrence.
+        # time against, and a suppressed run is still an occurrence. last_alert moves only on a
+        # CONFIRMED push: a failed one must retry next run, not sit out the cooldown.
         state[key] = {
-            "last_alert": now.isoformat() if alert else prior["last_alert"],
+            "last_alert": now.isoformat() if delivered else (prior or {}).get("last_alert"),
             "last_seen": now.isoformat(),
             "fingerprint": fingerprint,
         }

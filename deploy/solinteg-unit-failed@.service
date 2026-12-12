@@ -1,0 +1,15 @@
+[Unit]
+Description=Push an alert that %i failed (OnFailure= target for the monitoring units)
+
+[Service]
+Type=oneshot
+User=solinteg
+WorkingDirectory=/opt/solinteg/app
+EnvironmentFile=/opt/solinteg/solinteg.env
+ExecStart=/opt/solinteg/app/.venv/bin/python /opt/solinteg/app/scripts/services/unit_failed.py %i
+# Sandbox: writes only its cooldown state file under /opt/solinteg.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/solinteg

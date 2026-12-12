@@ -1,6 +1,8 @@
 [Unit]
 Description=Solinteg dispatch-loop watchdog (one-shot safety check)
 After=network-online.target
+# A crash here would otherwise stop the alerts it exists to send.
+OnFailure=solinteg-unit-failed@%n.service
 
 [Service]
 Type=oneshot
