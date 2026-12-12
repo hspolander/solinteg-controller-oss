@@ -2,8 +2,10 @@
 # Root-owned, read-only wrapper for routine telemetry health checks. Installed at
 # /usr/local/bin/solinteg-telemetry-ro (see deploy/solinteg-telemetry-ro.sudoers) so your own
 # login user can run passwordless `sudo solinteg-telemetry-ro ...` for routine health checks
-# without a general NOPASSWD sudo grant. Runs as root for `logs`; `sql` and `heartbeat` drop to
-# the solinteg user first (see the comments there).
+# without a general NOPASSWD sudo grant. Runs as root for `logs` and `armed`; `sql` and
+# `heartbeat` drop to the solinteg user first (see the comments there). `armed` stays root on
+# purpose: a planted symlink at the env path can only surface a line starting
+# SOLINTEG_CONTROL_ARMED=.
 #
 # Every subcommand is a fixed, validated shape — no arbitrary SQL, no arbitrary journalctl
 # unit/args — because the sudoers rule that invokes this only restricts WHICH PROGRAM runs
@@ -13,6 +15,7 @@ set -euo pipefail
 
 DB=/opt/solinteg/telemetry.db
 HEARTBEAT=/opt/solinteg/dispatch-heartbeat.json
+ENV_FILE=/opt/solinteg/solinteg.env
 # The backup pair was added 2026-09-04. Their journals turned out to be the only way to see why
 # an offsite sync was failing (a Backblaze storage cap), and without them the diagnosis needed a
 # password prompt every time — for the one pair of units whose entire job is silent overnight
@@ -27,6 +30,7 @@ usage() {
   echo "usage: $(basename "$0") sql <SELECT ...>" >&2
   echo "       $(basename "$0") logs <unit> <since>   (since like '-30 days')" >&2
   echo "       $(basename "$0") heartbeat" >&2
+  echo "       $(basename "$0") armed" >&2
   exit 2
 }
 
@@ -90,6 +94,13 @@ case "$1" in
     # swapped for a symlink to /etc/shadow, and a root `cat` made this a passwordless read of
     # any file on the box.
     exec runuser -u solinteg -- cat "$HEARTBEAT"
+    ;;
+  armed)
+    [ $# -eq 1 ] || usage
+    # Runs as root, so an empty result means the line is genuinely absent, not a permission
+    # failure masquerading as "unset" (a plain non-root read of this 600-permissioned file
+    # silently returns empty either way).
+    grep -h '^SOLINTEG_CONTROL_ARMED=' "$ENV_FILE" || echo 'SOLINTEG_CONTROL_ARMED=<unset>'
     ;;
   *)
     usage

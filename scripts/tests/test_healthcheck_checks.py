@@ -141,6 +141,15 @@ class CheckWeatherStaleTests(unittest.TestCase):
         self.assertEqual(alert[KEY], "weather_stale")
         self.assertEqual(alert[PRIORITY], notify.PRIORITY_LOW)
 
+    def test_fresh_rows_with_empty_values_count_as_stale(self):
+        """A station can come back posting rows with every value NaN (stored as NULL) for hours.
+        Keying on MAX(timestamp) would clear the alert the moment those rows start."""
+        con = con_with("weather")
+        con.execute("INSERT INTO weather VALUES (?, 18.0)", (ago(hc.WEATHER_STALE_S + 1),))
+        con.execute("INSERT INTO weather VALUES (?, NULL)", (ago(60),))
+        alert = hc.check_weather_stale(con, NOW)
+        self.assertEqual(alert[KEY], "weather_stale")
+
     def test_its_threshold_is_looser_than_the_pollers(self):
         # Weather polls every 60 s but only matters hourly; sharing POLLER_STALE_S would alert
         # on every transient cloud-API hiccup.
@@ -182,6 +191,18 @@ class CheckTodaysPlanTests(unittest.TestCase):
         con.execute("INSERT INTO price_snapshots VALUES (?, ?)", (self.TODAY, ago(60)))
         con.execute("INSERT INTO optimizer_runs VALUES (?, ?)", (self.TODAY, ago(60)))
         now = self.midnight_plus(hc.PLAN_GRACE_AFTER_MIDNIGHT_S + 60)
+        self.assertIsNone(hc.check_todays_plan(con, self.TODAY, now))
+
+    def test_a_plan_that_stopped_updating_alerts(self):
+        # Review 1.3: a row for today existing is not enough; the newest must be recent.
+        con = con_with("price_snapshots", "optimizer_runs")
+        now = self.midnight_plus(12 * 3600)
+        con.execute("INSERT INTO price_snapshots VALUES (?, ?)", (self.TODAY, now.isoformat()))
+        old = (now - timedelta(seconds=hc.PLAN_STALE_ALERT_S + 60)).isoformat()
+        con.execute("INSERT INTO optimizer_runs VALUES (?, ?)", (self.TODAY, old))
+        self.assertEqual(hc.check_todays_plan(con, self.TODAY, now)[KEY], "stale_plan")
+        fresh = (now - timedelta(seconds=600)).isoformat()
+        con.execute("INSERT INTO optimizer_runs VALUES (?, ?)", (self.TODAY, fresh))
         self.assertIsNone(hc.check_todays_plan(con, self.TODAY, now))
 
     def test_yesterdays_rows_do_not_satisfy_today(self):
@@ -443,6 +464,73 @@ class SocCollapseTests(unittest.TestCase):
     def test_empty_or_missing_table_does_not_crash(self):
         self.assertIsNone(hc.check_soc_collapse(self.db([]), NOW))
         self.assertIsNone(hc.check_soc_collapse(sqlite3.connect(":memory:"), NOW))
+
+
+class ModeWriteBudgetTests(unittest.TestCase):
+    """check_mode_write_budget counts working-mode changes from the poller's readback since
+    Stockholm midnight (NOW = 14:00 local, midnight = 22:00 UTC the day before)."""
+
+    def setUp(self):
+        # Most cases below pin the all-writes count; the general scope has its own tests.
+        for name, value in (("AUTO_EMULATION", "1"), ("MODE_WRITE_BUDGET_SCOPE", "all")):
+            patcher = mock.patch.object(hc, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_general_scope_counts_only_changes_into_general(self):
+        with mock.patch.object(hc, "MODE_WRITE_BUDGET_SCOPE", "general"):
+            # 11 changes in all, but only 5 of them into General (257): quiet.
+            self.assertIsNone(hc.check_mode_write_budget(self.db([257, 771] * 6), NOW))
+            # 11 changes into General (22 in all): alerts, and says what it counted.
+            issue = hc.check_mode_write_budget(self.db([771, 257] * 11), NOW)
+            self.assertIn("11 times today into General", issue[1])
+
+    def test_quiet_while_emulation_is_only_in_shadow(self):
+        with mock.patch.object(hc, "AUTO_EMULATION", "shadow"):
+            self.assertIsNone(hc.check_mode_write_budget(self.db([257, 771] * 20), NOW))
+
+    @staticmethod
+    def db(modes, start_s_ago=3600, with_mode_writes=False):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE readings (timestamp TEXT, work_mode_raw INTEGER)")
+        con.executemany("INSERT INTO readings VALUES (?, ?)",
+                        [(ago(start_s_ago - 20 * i), m) for i, m in enumerate(modes)])
+        if with_mode_writes:
+            con.execute("CREATE TABLE mode_writes (timestamp TEXT, mode INTEGER, source TEXT)")
+            con.executemany("INSERT INTO mode_writes VALUES (?, 771, ?)",
+                            [(ago(100), "apply:charge"), (ago(90), "apply:charge"), (ago(80), "revert:shutdown")])
+        return con
+
+    def test_at_the_budget_is_quiet(self):
+        modes = [257, 771] * 5 + [257]  # 10 changes
+        self.assertIsNone(hc.check_mode_write_budget(self.db(modes), NOW))
+
+    def test_over_the_budget_alerts_with_the_source_breakdown(self):
+        modes = [257, 771] * 6  # 11 changes
+        issue = hc.check_mode_write_budget(self.db(modes, with_mode_writes=True), NOW)
+        # A one-shot (key, title, message), keyed by the Stockholm date: at most one push a day.
+        self.assertEqual(issue[KEY], hc.ONESHOT_PREFIX + "mode_write_budget:"
+                         + NOW.astimezone(hc.STOCKHOLM).date().isoformat())
+        self.assertIn("11 times", issue[1])
+        self.assertIn("apply:charge 2", issue[2])
+
+    def test_changes_before_stockholm_midnight_do_not_count(self):
+        # 15 h ago = 23:00 local yesterday: all of these flips belong to yesterday.
+        modes = [257, 771] * 10
+        self.assertIsNone(hc.check_mode_write_budget(self.db(modes, start_s_ago=15 * 3600), NOW))
+
+    def test_missing_tables_do_not_crash(self):
+        self.assertIsNone(hc.check_mode_write_budget(sqlite3.connect(":memory:"), NOW))
+        issue = hc.check_mode_write_budget(self.db([257, 771] * 6), NOW)
+        self.assertIn("mode_writes table missing", issue[2])
+
+    def test_zero_budget_turns_it_off(self):
+        with mock.patch.object(hc, "MODE_WRITE_BUDGET", 0):
+            self.assertIsNone(hc.check_mode_write_budget(self.db([257, 771] * 20), NOW))
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 if __name__ == "__main__":

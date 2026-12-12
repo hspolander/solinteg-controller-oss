@@ -94,6 +94,28 @@ SETTLE_S = 0.4               # delay before reading a written register back
 POWER_TOL_RAW = 5            # readback tolerance in 0.01 kW units (=50 W)
 
 
+# Periodic full charge. The 98 % ceiling means grid-funded charging never reaches 100 %, so in
+# winter the BMS never re-anchors its SoC estimate at the top and the coulomb count drifts. It
+# then corrects at the bottom instead: on 2026-10-13 (7 days after the last 100 %) and
+# 2026-11-09 (12 days after) the BMS found the pack empty at a displayed 9.2 % / 8.0 % and
+# re-scaled to ~0 %. Solinteg (2026-11-04) recommends a full charge at regular intervals.
+# dispatch_loop sets this flag when no reading reached FULL_CHARGE_REACHED_PCT within its
+# window; while it is set, the ceiling is 100 % instead of SOC_CEILING_PCT.
+FULL_CHARGE_CEILING_PCT = 100.0
+_full_charge_due = False
+
+
+def set_full_charge_due(due: bool) -> None:
+    global _full_charge_due
+    _full_charge_due = bool(due)
+
+
+def soc_ceiling_pct() -> float:
+    """The charge ceiling in force right now: 100 % while a full charge is due, else
+    SOC_CEILING_PCT."""
+    return FULL_CHARGE_CEILING_PCT if _full_charge_due else SOC_CEILING_PCT
+
+
 def clamp_power_w(power_w: int) -> int:
     """Clamp a requested power magnitude to the binding hardware limit."""
     return max(0, min(int(power_w), BATTERY_MAX_W, GRID_CAP_W))
@@ -167,7 +189,7 @@ class Inverter:
     def write_u16(self, addr: int, value: int, *, verify: bool = True) -> None:
         """FC06 write of a single holding register. value may be a signed S16
         (encoded two's-complement). Checks the Modbus result and reads back."""
-        if not ARMED:
+        if not _writes_enabled():
             log.warning("DISARMED: skipping write %d = %d (set SOLINTEG_CONTROL_ARMED=1)", addr, value)
             return
         raw = value & 0xFFFF
@@ -240,6 +262,41 @@ def restore_ac_limits(inv: Inverter) -> None:
     inv.write_u16(REG_MAX_AC_INPUT, (-GRID_CAP_RAW) & 0xFFFF, verify=False)
 
 
+# Called with the new mode on every REAL write of 50000 (see set_work_mode). dispatch_loop.py
+# sets it to record the write in telemetry.db's mode_writes table, which its daily write budget
+# counts. None (the default, and the CLI's case) means writes are not recorded.
+MODE_WRITE_HOOK = None
+
+
+def set_work_mode(inv: Inverter, mode: int) -> bool:
+    """The one place that writes 50000. Returns True when it actually wrote.
+
+    50000 is stored in EEPROM/FLASH, and Solinteg recommends at most 10 writes a day
+    (MODBUS.md, 2026-11-04). So a write of the mode the inverter is already in is skipped:
+    before 2026-11-04 every charge<->discharge switch (different priority, so no fast path)
+    rewrote 0x303 over 0x303, a flash write the readings-based count could not even see.
+    A failed readback writes anyway, since the write is what the caller needs to happen.
+    The hook is called BEFORE the write, so a write that fails mid-way is still counted:
+    over-counting only makes the budget more cautious.
+    """
+    if not _writes_enabled():
+        inv.write_u16(REG_WORK_MODE, mode)  # logs the skipped write, opens no connection
+        return False
+    try:
+        if inv.work_mode() == mode:
+            log.info("set_work_mode: already 0x%X — no write (50000 is flash-backed)", mode)
+            return False
+    except Exception as exc:  # noqa: BLE001 — the write below is the fail-safe path
+        log.warning("set_work_mode: readback failed (%s) — writing 0x%X anyway", exc, mode)
+    if MODE_WRITE_HOOK is not None:
+        try:
+            MODE_WRITE_HOOK(mode)
+        except Exception as exc:  # noqa: BLE001 — recording must never block a mode change
+            log.error("set_work_mode: recording the write failed: %s", exc)
+    inv.write_u16(REG_WORK_MODE, mode)
+    return True
+
+
 def return_to_auto(inv: Inverter) -> None:
     """Hand dispatch back to the inverter's self-use logic. The fail-safe state."""
     global _forced_active
@@ -253,9 +310,35 @@ def return_to_auto(inv: Inverter) -> None:
     # inverter is in a known commanded state throughout, not a runaway one.
     if _forced_active:
         restore_ac_limits(inv)
-    inv.write_u16(REG_WORK_MODE, WORK_MODE_GENERAL)
+    set_work_mode(inv, WORK_MODE_GENERAL)
     inv.write_u16(REG_BATT_POWER_TARGET, 0, verify=False)
     _forced_active = False
+
+
+# True only inside force_return_to_auto: the one write sequence allowed while DISARMED.
+_safe_revert_override = False
+
+
+def _writes_enabled() -> bool:
+    return ARMED or _safe_revert_override
+
+
+def force_return_to_auto(inv: Inverter) -> None:
+    """return_to_auto that also runs when DISARMED.
+
+    Disarming must leave the inverter in General, but if the armed process's own shutdown
+    revert failed, every later write was a no-op and nothing could ever undo the forced state.
+    Going back to General (with the AC caps reasserted, since the process that forced the
+    inverter may have left them restricted) is always the safe direction, so it is exempt from
+    the arm switch. Callers decide WHEN (disarmed dispatch_loop on a non-General readback; the
+    watchdog on a dead loop); this only lifts the gate for the duration of the revert."""
+    global _safe_revert_override, _forced_active
+    _safe_revert_override = True
+    _forced_active = True  # reassert caps too: we don't know what the forcing process left
+    try:
+        return_to_auto(inv)
+    finally:
+        _safe_revert_override = False
 
 
 def set_soc_floor(inv: Inverter, floor_pct: float = SOC_FLOOR_PCT) -> None:
@@ -306,8 +389,9 @@ def force_charge(inv: Inverter, power_w: int) -> None:
         return_to_auto(inv)
         return
     soc = inv.soc_pct()
-    if soc >= SOC_CEILING_PCT:
-        log.info("force_charge: SoC %.1f%% >= ceiling %.1f%% — returning to auto instead", soc, SOC_CEILING_PCT)
+    ceiling = soc_ceiling_pct()
+    if soc >= ceiling:
+        log.info("force_charge: SoC %.1f%% >= ceiling %.1f%% — returning to auto instead", soc, ceiling)
         return_to_auto(inv)
         return
     raw = sign * (power_w // 10)
@@ -321,7 +405,7 @@ def force_charge(inv: Inverter, power_w: int) -> None:
     inv.write_u16(REG_BATT_POWER_TARGET, raw)                    # power before mode
     if not already_set:
         time.sleep(0.3)
-        inv.write_u16(REG_WORK_MODE, WORK_MODE_EMS_BATTCTRL)
+        set_work_mode(inv, WORK_MODE_EMS_BATTCTRL)
     _forced_active = True
 
 
@@ -350,7 +434,7 @@ def force_discharge(inv: Inverter, power_w: int) -> None:
     inv.write_u16(REG_BATT_POWER_TARGET, raw)
     if not already_set:
         time.sleep(0.3)
-        inv.write_u16(REG_WORK_MODE, WORK_MODE_EMS_BATTCTRL)
+        set_work_mode(inv, WORK_MODE_EMS_BATTCTRL)
     _forced_active = True
 
 
@@ -359,7 +443,7 @@ def force_hold(inv: Inverter, min_soc_pct: float) -> bool:
 
     The one deliberate exception to "never park 0x303 at 50207=0" (force_charge/force_discharge
     refuse 0 W for that reason): in a no-solar deficit slot, blocking self-consumption IS the
-    point. Probed on-device (MODBUS.md, scripts/tools/probe_hold_freeze.py): battery
+    point. Probed on-device 2026-10-01 (MODBUS.md, scripts/tools/probe_hold_freeze.py): battery
     at 0 W, grid carried the whole house on all three phases, SoC unchanged, with NO restrictive
     cap written. That matters: nothing here can be left behind that return_to_auto would have to
     undo beyond the mode itself. Same register sequence as force_discharge at power 0, so a
@@ -386,7 +470,59 @@ def force_hold(inv: Inverter, min_soc_pct: float) -> bool:
     inv.write_u16(REG_BATT_POWER_TARGET, 0)
     if not already_set:
         time.sleep(0.3)
-        inv.write_u16(REG_WORK_MODE, WORK_MODE_EMS_BATTCTRL)
+        set_work_mode(inv, WORK_MODE_EMS_BATTCTRL)
+    _forced_active = True
+    return True
+
+
+def force_emulated_auto(inv: Inverter, power_w: int, min_discharge_soc_pct: float) -> bool:
+    """Stay in EMS BattCtrl and do what auto would: power_w is SIGNED (+discharge/−charge) and
+    the caller (dispatch_loop) recomputes it every tick as live house load − PV.
+
+    Exists to save 50000 writes (flash, Solinteg: <= 10/day): a short auto gap between two EMS
+    stints costs two mode writes, this costs none. Replayed 2026-11-04 (MODBUS.md): the 60 s
+    tick lag costs ~1.5 kr per 36 days at a 30-min gap cutoff.
+
+    Guards, each a difference from auto chosen to be the cautious side:
+      - SoC below SOC_FLOOR_PCT returns to auto. The inverter's native floor (52503) is what
+        recovers a BMS re-scale like 2026-10-13, and whether it acts inside EMS mode is unprobed.
+      - Below min_discharge_soc_pct no discharge (power clamped to 0). Auto tapers its
+        discharge there (measured: 670 W of a 989 W load at 8.5-12 %); a full-load setpoint
+        would drain to the floor faster than auto ever does.
+      - At or above soc_ceiling_pct() no charge.
+    Uses the proven register combinations: charge with PV priority (as force_charge), discharge
+    and 0 W with battery priority (as force_discharge/force_hold). A direction change rewrites
+    the caps and priority (RAM) but never the mode, which set_work_mode skips when unchanged.
+    Returns False when it returned to auto instead.
+    """
+    global _forced_active
+    sign = _charge_sign()
+    soc = inv.soc_pct()
+    if soc < SOC_FLOOR_PCT:
+        log.info("force_emulated_auto: SoC %.1f%% < floor %.1f%% — returning to auto", soc, SOC_FLOOR_PCT)
+        return_to_auto(inv)
+        return False
+    p = int(power_w)
+    if p > 0 and soc < min_discharge_soc_pct:
+        p = 0
+    if p < 0 and soc >= soc_ceiling_pct():
+        p = 0
+    mag = clamp_power_w(abs(p))
+    charging = p < 0
+    priority = 0 if charging else 1
+    raw = sign * (mag // 10) if charging else -sign * (mag // 10)
+    already_set = _already_set_for(inv, priority=priority)
+    log.info("force_emulated_auto: requested %+d W -> %s %d W (raw %d), SoC %.1f%%%s", power_w,
+             "charge" if charging else "discharge", mag, raw, soc,
+             " (fast path)" if already_set else "")
+    if not already_set:
+        inv.write_u16(REG_MAX_AC_OUTPUT, GRID_CAP_RAW)
+        inv.write_u16(REG_MAX_AC_INPUT, (-GRID_CAP_RAW) & 0xFFFF)
+        inv.write_u16(REG_PRIORITY, priority)
+    inv.write_u16(REG_BATT_POWER_TARGET, raw)
+    if not already_set:
+        time.sleep(0.3)
+        set_work_mode(inv, WORK_MODE_EMS_BATTCTRL)
     _forced_active = True
     return True
 

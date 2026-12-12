@@ -142,9 +142,8 @@ check "heartbeat content returned"       yes "$(outHas '"ok":true')"
 # /opt/solinteg is solinteg-owned, so a root cat of a swapped-in symlink was a passwordless
 # read of any file on the box.
 check "heartbeat reads as solinteg"      yes "$(outHas '^runuser -u solinteg -- cat ')"
-# No `armed` subcommand in this wrapper — reading SOLINTEG_CONTROL_ARMED is documented as a
-# direct `sudo grep` in CLAUDE.md instead, so there is nothing here to test for it.
-check "armed is not a subcommand"        2 "$(run armed)"
+run armed >/dev/null
+check "armed reports the control flag"   yes "$(outHas '^SOLINTEG_CONTROL_ARMED=1')"
 
 echo
 echo "passed $pass, failed $fail"

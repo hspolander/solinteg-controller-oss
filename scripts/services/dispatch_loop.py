@@ -52,7 +52,7 @@ SAFETY:
   - A failure in decide() itself (e.g. a corrupt dispatch_json row) also triggers a
     best-effort revert, so a run of bad data can't leave a previous slot's forced setpoint
     running indefinitely just because a new one can't be computed. Only the FIRST failure of
-    a streak reverts (decide_failure_reverted, in the main loop) — once armed, a persistent
+    a streak reverts (handle_decide_failure, retried until the revert succeeds) — once armed, a persistent
     failure (the same bad row on every tick) must not re-write the register every 60s
     forever, which would repeatedly stomp any mode the owner set by hand via the inverter's
     own app. The flag clears the moment decide() succeeds again, so a fresh failure later
@@ -71,7 +71,7 @@ SAFETY:
     checked against live solar (check_solar_funding) — on EVERY loop iteration while
     the charge is active, not just at the moment it starts. decide() re-reads live.json
     and re-runs the check every LOOP_INTERVAL_S, and that result is folded into the
-    target used for the apply decision (see the main loop), so a cloud rolling in
+    target used for the apply decision (effective_target), so a cloud rolling in
     mid-slot triggers an immediate fallback to auto rather than waiting for the slot
     boundary or the next DISPATCH_REASSERT_S. The DP plans each charge against forecast
     solar; force_charge opens grid import at the full cap, so if that solar doesn't
@@ -125,7 +125,7 @@ SAFETY:
     depletion as drift; (3) retargets smaller than LIVE_LOAD_DEADBAND_W wait for the
     next reassert, so load noise doesn't write the register every tick.
   - An idle decision only writes the auto/General register when the loop's own last
-    confirmed write left something else set (loop_in_auto, main loop) — idle slot
+    confirmed write left something else set (loop_in_auto, apply_decision) — idle slot
     boundaries still log their control_actions row (armed-coverage measurement reads row
     cadence as "loop alive", see lib/oracle.ts's ARMED_SEGMENT_CAP_MS), but no longer
     re-poke General mode every 15 min, which would blindly overwrite a mode the owner set
@@ -196,6 +196,16 @@ Environment variables (beyond inverter_control.py's own SOLINTEG_* / SOLINTEG_CO
                                 tracking (follow_decision). "shadow" changes nothing but tags
                                 eligible rows (detail_json follow_eligible=1).
   DISPATCH_FOLLOW_MAX_GRID_W    |planned grid| at or under this counts as ~zero (default 300).
+  SOLINTEG_AUTO_EMULATION       "0" | "shadow" | "1" (default "shadow"): stay in
+                                EMS with a load-following setpoint instead of switching to auto,
+                                to keep 50000 (flash) writes within the daily budget. See the
+                                MODE-WRITE BUDGET note beside the constant.
+  SOLINTEG_EMULATE_GAP_MAX_MIN  auto gaps up to this long are emulated (default 30).
+  SOLINTEG_MODE_WRITE_BUDGET    50000 writes per Stockholm day (default 10; 0 = no budget).
+  SOLINTEG_MODE_WRITE_BUDGET_SCOPE  "general" (default): only writes of General (0x101) count,
+                                since EMS-mode writes are not stored in flash (per Solinteg
+                                support); "all": every 50000 write counts.
+  SOLINTEG_EMULATE_MIN_DISCHARGE_SOC_PCT  no emulated discharge below this SoC (default 12).
   DISPATCH_LIVE_LOAD_ROUND_W   live-tracked discharge target is rounded to the nearest this
                                 many watts (default 100) — precision of the written setpoint,
                                 not the write-frequency control (that's the deadband below).
@@ -226,6 +236,13 @@ Environment variables (beyond inverter_control.py's own SOLINTEG_* / SOLINTEG_CO
   DISPATCH_REPLAN_URL           where to POST the replan request (default
                                 http://localhost:3000/api/replan — the web app runs on the same
                                 NUC, see solinteg-web.service)
+  DISPATCH_MAX_PLAN_AGE_S       oldest plan (by logged_at) the loop acts on; older, or stamped
+                                > 5 min in the future (wrong clock), idles in auto and asks
+                                for a replan (default 2700; 0 disables)
+  DISPATCH_DECIDE_FAIL_ALERT_S  seconds of consecutive decide() failures before an alert
+                                (default 900; converted to ticks at DISPATCH_LOOP_INTERVAL_S)
+  DISPATCH_DISARMED_CHECK_ALERT_S  seconds of failed disarmed mode checks before an URGENT
+                                alert (default 600)
 """
 
 import json
@@ -240,16 +257,22 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import common  # sibling module (scripts/services/) — script dir is sys.path[0]
+import inverter_control
 from inverter_control import (
     ARMED,
     SOC_FLOOR_PCT,
+    soc_ceiling_pct,
     Inverter,
     force_charge,
     force_discharge,
+    force_emulated_auto,
     force_hold,
+    force_return_to_auto,
     return_to_auto,
     clamp_power_w,
+    WORK_MODE_EMS_BATTCTRL,
 )
+import notify
 
 log = logging.getLogger("solinteg.dispatch")
 
@@ -285,8 +308,10 @@ FORCED_ACTIONS = ("charge", "discharge", "hold")
 AUTO_ACTIONS = ("idle",)
 # Actions the EXECUTOR derives on its own, which the optimizer never emits (so they sit outside
 # the contract above). "follow" is a plan `discharge` slot whose grid position is ~zero,
-# executed in auto so the inverter covers the house itself; see follow_decision().
-EXECUTOR_ACTIONS = ("follow",)
+# executed in auto so the inverter covers the house itself; see follow_decision(). "emulate" is
+# auto done from EMS BattCtrl (setpoint = live load − PV) to save a 50000 flash write; see
+# resolve_emulation().
+EXECUTOR_ACTIONS = ("follow", "emulate")
 # Actions the inverter executes in auto/General mode. Write-gating treats them alike: no timed
 # re-assert (General doesn't decay, and re-poking would overwrite a mode set in the inverter's
 # own app) and no register write when the loop already left the inverter in auto.
@@ -362,6 +387,78 @@ DISCHARGE_FOLLOW = os.environ.get("DISPATCH_DISCHARGE_FOLLOW", "shadow")
 FOLLOW_MAX_GRID_W = float(os.environ.get("DISPATCH_FOLLOW_MAX_GRID_W", "300"))
 
 
+# MODE-WRITE BUDGET. 50000 (working mode) is flash-backed and Solinteg recommends at most 10
+# writes a day; the reference deployment averaged ~37 before this existed (MODBUS.md). Every
+# auto <-> EMS switch is one write, and most auto stints were a single slot between two EMS
+# stints. When the inverter is in EMS and the next tick resolves to auto, resolve_emulation()
+# decides between:
+#   - real auto (one write out, one back), or
+#   - "emulate": stay in EMS BattCtrl with setpoint = live load − PV (no write).
+# Emulate when the auto gap until the next EMS slot is <= EMULATE_GAP_MAX_MIN, or when leaving
+# would not leave budget to come back (writes today + 2 > MODE_WRITE_BUDGET; + 1 if no EMS slot
+# is planned for the rest of the day). Never leaving without budget to return is the point: the
+# budget can run out while we are in EMS (cheap: the rest of the day is emulated), never while
+# we are in auto with a planned charge ahead (expensive: the charge would be skipped).
+# NOT budgeted, always allowed: restart self-heal, error reverts, shutdown, watchdog, live data
+# stale while emulating, SoC under the floor. Entering EMS from auto is also always allowed (a
+# skipped forced charge costs far more than one write); over budget it is flagged in the row.
+# "0" = off, "shadow" (the default here) = decide and tag rows (detail_json
+# emulation=shadow:<choice>) but change nothing, "1" = execute. Every real 50000 write is
+# recorded in mode_writes in all three modes, so shadow shows your own write count first.
+# The reference deployment runs "1"; its cost there was small (the 60 s tick lag behind a
+# fast load change), but run shadow on YOUR install before turning it on.
+#
+# BUDGET SCOPE. Solinteg support confirmed (2026-11) that a 50000 value sent from EMS
+# (0x301-0x303) is not stored in the inverter, so it has no write-cycle limit; General (0x101)
+# is. So by default only writes of General count: leaving EMS costs 1, coming back costs 0.
+# "all" = count every 50000 write.
+AUTO_EMULATION = os.environ.get("SOLINTEG_AUTO_EMULATION", "shadow")
+EMULATE_GAP_MAX_MIN = float(os.environ.get("SOLINTEG_EMULATE_GAP_MAX_MIN", "30"))
+MODE_WRITE_BUDGET = int(os.environ.get("SOLINTEG_MODE_WRITE_BUDGET", "10"))
+MODE_WRITE_BUDGET_SCOPE = os.environ.get("SOLINTEG_MODE_WRITE_BUDGET_SCOPE", "general")
+WORK_MODE_GENERAL_RAW = 0x101  # inverter_control.WORK_MODE_GENERAL; mode_writes.mode stores it
+# Below this SoC an emulated auto does not discharge: auto itself tapers there (MODBUS.md).
+EMULATE_MIN_DISCHARGE_SOC_PCT = float(os.environ.get("SOLINTEG_EMULATE_MIN_DISCHARGE_SOC_PCT", "12"))
+
+
+# Periodic full charge (see FULL_CHARGE_CEILING_PCT in inverter_control): when no reading
+# reached FULL_CHARGE_REACHED_PCT in the last FULL_CHARGE_INTERVAL_DAYS, the 98 % ceiling is
+# lifted to 100 % until one does. 0 disables. The plan already targets the full pack (the
+# optimizer never modelled the ceiling), so lifting it is enough for a nightly charge to finish.
+FULL_CHARGE_INTERVAL_DAYS = float(os.environ.get("SOLINTEG_FULL_CHARGE_INTERVAL_DAYS", "3"))
+FULL_CHARGE_REACHED_PCT = 99.5
+
+
+def full_charge_due(con: sqlite3.Connection, now: datetime) -> bool:
+    """True when the last FULL_CHARGE_INTERVAL_DAYS hold readings but none at or above
+    FULL_CHARGE_REACHED_PCT. No readings at all (poller down, fresh DB) means unknown, and
+    unknown keeps the normal ceiling."""
+    if FULL_CHARGE_INTERVAL_DAYS <= 0:
+        return False
+    since = (now - timedelta(days=FULL_CHARGE_INTERVAL_DAYS)).isoformat()
+    row = con.execute("SELECT COUNT(*), MAX(soc_pct) FROM readings WHERE timestamp >= ?",
+                      (since,)).fetchone()
+    if not row or not row[0] or row[1] is None:
+        return False
+    return float(row[1]) < FULL_CHARGE_REACHED_PCT
+
+
+def refresh_full_charge_due(con: sqlite3.Connection, now: datetime) -> None:
+    """Push full_charge_due() into inverter_control, logging transitions. A failure keeps the
+    previous value: a DB hiccup must not flip the ceiling or break the tick."""
+    try:
+        due = full_charge_due(con, now)
+    except sqlite3.Error as exc:
+        log.warning("full-charge check failed (%s) — keeping ceiling %.1f%%", exc, soc_ceiling_pct())
+        return
+    if due != inverter_control._full_charge_due:
+        log.info("full charge %s — charge ceiling now %.1f%%",
+                 f"due (no SoC >= {FULL_CHARGE_REACHED_PCT}% in {FULL_CHARGE_INTERVAL_DAYS:g} days)"
+                 if due else "reached", inverter_control.FULL_CHARGE_CEILING_PCT if due
+                 else inverter_control.SOC_CEILING_PCT)
+    inverter_control.set_full_charge_due(due)
+
+
 def read_live_soc_pct(now: datetime):
     """Live SoC % from live.json, or None if missing/stale — same staleness rule as
     read_live_reading."""
@@ -427,12 +524,124 @@ def follow_decision(slot: dict):
         return False, ""
     return True, (f"follow: planned grid {planned_grid_w:+.0f} W is ~zero, so auto covers the "
                   f"house load natively")
+
+
+def plan_slot_needs_ems(slot: dict) -> bool:
+    """Will this FUTURE plan slot run in EMS mode? Plan-side only (no live data for the future):
+    a charge, a discharge that does not follow, or an idle slot meeting hold_decision's plan-side
+    thresholds. Live guards can still turn one of these into auto on the day; the gap is then
+    re-evaluated on that tick."""
+    action = slot.get("action")
+    if action in ("charge", "hold"):  # 'hold' here is the planner's gated solar hold
+        return True
+    if action == "discharge":
+        follow, _ = follow_decision(slot)
+        return not (follow and DISCHARGE_FOLLOW == "1")
+    if action == "idle" and HOLD_ENABLED:
+        floor_kwh = SOC_FLOOR_PCT / 100 * BATTERY_KWH
+        return (float(slot.get("loadFromGridKwh") or 0.0) >= HOLD_LOAD_FROM_GRID_KWH
+                and float(slot.get("socAfter") or 0.0) >= floor_kwh + HOLD_SOC_HEADROOM_KWH)
+    return False
+
+
+def auto_gap(dispatch: list, idx: int, now: datetime):
+    """Minutes from now until the next plan slot after idx that needs EMS mode, and whether that
+    slot starts on the same Stockholm day. (None, False) when no later slot in the plan needs EMS.
+    Slot starts come from dispatch[0]'s anchor plus elapsed time, DST-safe the same way as
+    slot_index_for_instant.
+
+    When the CURRENT slot itself is planned EMS, an auto-bound tick can only come from a live
+    guard (live solar surplus, live surplus covering a planned discharge), which flips back as
+    soon as the surplus dips; the gap then ends with this slot at the latest. Without this the
+    gap was measured to the next EMS slot (often hours away) and the loop spent real writes on
+    guard flapping: on the reference deployment about half of all exits to General lasted <= 15
+    min, sometimes three in four minutes. The plan-based gap applies
+    again at the next slot boundary."""
+    first_start = datetime.strptime(dispatch[0]["startTime"], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=STOCKHOLM)
+    first_utc = first_start.astimezone(UTC)
+    if plan_slot_needs_ems(dispatch[idx]):
+        end_utc = first_utc + timedelta(seconds=(idx + 1) * 15 * 60)
+        return max(0.0, (end_utc - now).total_seconds() / 60), True
+    for j in range(idx + 1, len(dispatch)):
+        if plan_slot_needs_ems(dispatch[j]):
+            start_utc = first_utc + timedelta(seconds=j * 15 * 60)
+            gap_min = (start_utc - now).total_seconds() / 60
+            return gap_min, stockholm_date(start_utc) == stockholm_date(now)
+    return None, False
+
+
+def emulation_choice(gap_min, ems_ahead_today: bool, writes_today: int,
+                     budget: int | None = None, gap_max_min: float | None = None,
+                     scope: str | None = None):
+    """The inverter is in EMS and this tick resolves to auto: switch to real auto, or emulate?
+    Returns ("auto" | "emulate", why). Pure, so the budget arithmetic is unit-tested directly.
+
+    budget <= 0 disables the budget (the gap rule still applies). scope "general" counts only
+    the write out to General (the way back into EMS is free); "all" counts both."""
+    budget = MODE_WRITE_BUDGET if budget is None else budget
+    gap_max_min = EMULATE_GAP_MAX_MIN if gap_max_min is None else gap_max_min
+    scope = MODE_WRITE_BUDGET_SCOPE if scope is None else scope
+    if gap_min is not None and gap_min <= gap_max_min:
+        return "emulate", f"auto gap {gap_min:.0f} min <= {gap_max_min:.0f} min: staying in EMS"
+    if budget <= 0:
+        return "auto", "no write budget configured"
+    needed = 2 if ems_ahead_today and scope == "all" else 1
+    gap_txt = "open-ended" if gap_min is None else f"{gap_min:.0f} min"
+    if writes_today + needed <= budget:
+        return "auto", (f"auto gap {gap_txt}: switching to auto ({writes_today}+{needed} of "
+                        f"{budget} mode writes today)")
+    return "emulate", (f"mode-write budget: {writes_today} of {budget} used today, leaving EMS "
+                       f"needs {needed} — emulating auto for this {gap_txt} gap")
+
+
+def emulated_setpoint_w(live):
+    """Signed battery setpoint (+discharge/−charge) that does what auto would: cover the house
+    from the battery, put PV surplus into it. None without fresh live data."""
+    if live is None:
+        return None
+    pv_w, house_load_w = live
+    required = round((house_load_w - pv_w) / LIVE_LOAD_ROUND_W) * LIVE_LOAD_ROUND_W
+    mag = clamp_power_w(abs(required))
+    return mag if required >= 0 else -mag
+
+
+def resolve_emulation(action: str, power_w: int, in_ems: bool, numbers: dict, writes_today: int,
+                      live, soc_pct, mode: str | None = None):
+    """Turn an auto-bound tick into "emulate" when that saves a 50000 write. See the MODE-WRITE
+    BUDGET note beside AUTO_EMULATION. Returns (action, power_w, why) — unchanged unless it
+    emulates. Records its reasoning in `numbers` in place.
+
+    "Auto-bound" also covers a forced action that force_charge/force_discharge would refuse at
+    the ceiling/floor and turn into auto inside the apply, pre-empted here from live SoC.
+    in_ems must mean the LOOP put the inverter in EMS (last_target known and not auto): from an
+    unknown state (restart) auto is the self-heal and is never second-guessed."""
+    mode = AUTO_EMULATION if mode is None else mode
+    if mode not in ("1", "shadow") or not in_ems:
+        return action, power_w, ""
+    refused = soc_pct is not None and (
+        (action == "charge" and soc_pct >= soc_ceiling_pct())
+        or (action == "discharge" and soc_pct <= SOC_FLOOR_PCT))
+    if action not in AUTO_MODE_ACTIONS and not refused:
+        return action, power_w, ""
+    choice, why = emulation_choice(numbers.get("auto_gap_min"),
+                                   bool(numbers.get("ems_ahead_today")), writes_today)
+    setpoint = emulated_setpoint_w(live) if choice == "emulate" else None
+    if choice == "emulate" and setpoint is None:
+        choice, why = "auto", "live data stale — auto instead of emulating (not budgeted)"
+    if choice == "emulate" and soc_pct is not None and soc_pct < SOC_FLOOR_PCT:
+        choice, why = "auto", f"SoC {soc_pct:.1f}% under the floor — auto (not budgeted)"
+    numbers["mode_writes_today"] = writes_today
+    if mode == "shadow":
+        numbers["emulation"] = f"shadow:{choice}"
+        return action, power_w, f"[shadow: would {choice}: {why}]"
+    numbers["emulation"] = choice
+    if choice == "auto":
+        return action, power_w, why
+    return "emulate", setpoint, why
 # Same env var lib/constants.ts's BATTERY_RT_EFF reads (kept in sync by the cross-language test).
 BATTERY_RT_EFF = float(os.environ.get("SOLINTEG_BATTERY_RT_EFF", "0.96"))
 ONE_WAY_EFF = BATTERY_RT_EFF ** 0.5
 HEARTBEAT_PATH = os.environ.get("DISPATCH_HEARTBEAT_PATH", "/opt/solinteg/dispatch-heartbeat.json")
-
-
 # See the module docstring's REPLAN TRIGGERS section for the full design. "0"/"1"/"shadow"
 # (not a bare bool) so a rollout can watch the trigger rate in journalctl in shadow mode before
 # it's allowed to actually reach the web app.
@@ -455,7 +664,7 @@ def maybe_request_replan(reason: str) -> None:
     TRIGGERS section for the full design and why every failure mode here is safe by construction.
 
     reason is one of "drift" / "divergence_skip" / "solar_shortfall" / "no_plan" /
-    "awaiting_tomorrow" (see the five call sites) — carried only for the log line, so journalctl
+    "stale_plan" / "awaiting_tomorrow" (see the call sites) — carried only for the log line, so journalctl
     shows which condition is driving replan traffic.
 
     Never raises: disabled (DISPATCH_REPLAN_TRIGGERS=0) and still-debounced both return silently
@@ -512,8 +721,40 @@ def init_db(path: str) -> sqlite3.Connection:
     except sqlite3.OperationalError:
         pass  # already applied
     con.execute("CREATE INDEX IF NOT EXISTS idx_control_ts ON control_actions(timestamp)")
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS mode_writes (
+            id        INTEGER PRIMARY KEY,
+            timestamp TEXT NOT NULL,
+            mode      INTEGER NOT NULL,
+            source    TEXT
+        )
+    """)
+    con.execute("CREATE INDEX IF NOT EXISTS idx_mode_writes_ts ON mode_writes(timestamp)")
     con.commit()
     return con
+
+
+def record_mode_write(con: sqlite3.Connection, mode: int, source: str) -> None:
+    """One real 50000 write (inverter_control.MODE_WRITE_HOOK). Feeds the daily budget."""
+    con.execute("INSERT INTO mode_writes (timestamp, mode, source) VALUES (?, ?, ?)",
+                (datetime.now(UTC).isoformat(), mode, source))
+    con.commit()
+
+
+def mode_writes_today(con: sqlite3.Connection, now: datetime, scope: str | None = None) -> int:
+    """Budgeted 50000 writes since Stockholm midnight: only writes of General under scope
+    "general" (the default, see MODE_WRITE_BUDGET_SCOPE), every write under "all". Persisted, so
+    a restart does not reset the budget."""
+    scope = MODE_WRITE_BUDGET_SCOPE if scope is None else scope
+    local = now.astimezone(STOCKHOLM)
+    midnight_utc = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    if scope == "all":
+        row = con.execute("SELECT COUNT(*) FROM mode_writes WHERE timestamp >= ?",
+                          (midnight_utc.isoformat(),)).fetchone()
+    else:
+        row = con.execute("SELECT COUNT(*) FROM mode_writes WHERE timestamp >= ? AND mode = ?",
+                          (midnight_utc.isoformat(), WORK_MODE_GENERAL_RAW)).fetchone()
+    return int(row[0]) if row else 0
 
 
 def log_action(con: sqlite3.Connection, slot_time, planned_action, power_w, outcome, detail="",
@@ -555,6 +796,41 @@ def load_latest_plan(con: sqlite3.Connection, price_date: str):
         return None, None, None, None
     start_soc_kwh, dispatch_json, inputs_json, has_tomorrow = row
     return start_soc_kwh, json.loads(dispatch_json), json.loads(inputs_json), has_tomorrow
+
+
+# Oldest plan the loop will act on. A live web app logs a new plan at
+# least every ~21 min (14-day max gap on the reference deployment), so 45 min means the web app or its
+# timers are down; beyond that the loop idles (auto) instead of running a plan built on hours-old
+# SoC and forecasts. A plan stamped more than PLAN_FUTURE_TOLERANCE_S in the future means the
+# clock is wrong (dead RTC, no NTP yet) and is refused the same way.
+MAX_PLAN_AGE_S = int(os.environ.get("DISPATCH_MAX_PLAN_AGE_S", "2700"))
+PLAN_FUTURE_TOLERANCE_S = 300
+
+
+def plan_age_s(con: sqlite3.Connection, price_date: str, now: datetime):
+    """Seconds since the newest plan for price_date was logged, or None if unreadable."""
+    row = con.execute(
+        "SELECT MAX(logged_at) FROM optimizer_runs WHERE price_date = ?", (price_date,)).fetchone()
+    if not row or row[0] is None:
+        return None
+    try:
+        logged = datetime.fromisoformat(row[0].replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if logged.tzinfo is None:
+        logged = logged.replace(tzinfo=UTC)
+    return (now - logged).total_seconds()
+
+
+def plan_too_old_reason(age_s) -> str | None:
+    """Why a plan of this age must not be acted on, or None if it's usable."""
+    if age_s is None or MAX_PLAN_AGE_S <= 0:
+        return None
+    if age_s > MAX_PLAN_AGE_S:
+        return f"latest plan is {age_s / 60:.0f} min old (limit {MAX_PLAN_AGE_S / 60:.0f})"
+    if age_s < -PLAN_FUTURE_TOLERANCE_S:
+        return f"latest plan is stamped {-age_s / 60:.0f} min in the future (clock wrong?)"
+    return None
 
 
 def slot_index_for_instant(dispatch: list, now: datetime):
@@ -772,6 +1048,11 @@ def decide(con: sqlite3.Connection, now: datetime):
         maybe_request_replan("no_plan")
         return None, "idle", 0, None, False, f"no optimizer plan logged for {price_date}", {}
 
+    stale = plan_too_old_reason(plan_age_s(con, price_date, now))
+    if stale:
+        maybe_request_replan("stale_plan")
+        return None, "idle", 0, None, False, stale, {}
+
     idx = slot_index_for_instant(dispatch, now)
     if idx is None:
         # A plan exists but doesn't cover THIS instant (now is before its first slot or past
@@ -788,7 +1069,6 @@ def decide(con: sqlite3.Connection, now: datetime):
     if has_tomorrow == 0 and (now_stockholm.hour, now_stockholm.minute) >= (13, 5):
         maybe_request_replan("awaiting_tomorrow")
 
-
     slot_time = dispatch[idx]["startTime"]  # the plan's own label, for logging only
     action = dispatch[idx]["action"]
     prev_soc = expected_prev_soc_kwh(dispatch, idx, start_soc_kwh)
@@ -801,6 +1081,14 @@ def decide(con: sqlite3.Connection, now: datetime):
             numbers["buy_ore"] = round(float(slot_inputs["buyPrice"]), 2)
         if slot_inputs.get("sellPrice") is not None:
             numbers["sell_ore"] = round(float(slot_inputs["sellPrice"]), 2)
+    # For resolve_emulation (main): how long an auto stretch starting now would last. A bug here
+    # must leave the keys absent (= open-ended gap, the pre-2026-11-04 behaviour), never throw.
+    try:
+        gap_min, ems_ahead_today = auto_gap(dispatch, idx, now)
+        numbers["auto_gap_min"] = None if gap_min is None else round(gap_min, 1)
+        numbers["ems_ahead_today"] = 1 if ems_ahead_today else 0
+    except Exception as exc:  # noqa: BLE001
+        log.warning("auto-gap lookahead failed (%s) — treating the gap as open-ended", exc)
 
     if action == "idle":
         # For the dashboard's "next action" framing on an idle slot — cheap to compute
@@ -906,10 +1194,12 @@ def apply_target(inv: Inverter, action: str, power_w: int) -> None:
         force_hold(inv, HOLD_MIN_SOC_PCT)
     elif action == "follow":
         return_to_auto(inv)  # auto/self-use covers the house load itself, without our poll lag
+    elif action == "emulate":
+        force_emulated_auto(inv, power_w, EMULATE_MIN_DISCHARGE_SOC_PCT)
     else:
         if action not in AUTO_ACTIONS:
             log.warning(
-                "unrecognised dispatch action %r - falling back to auto. The plan expected "
+                "unrecognised dispatch action %r — falling back to auto. The plan expected "
                 "behaviour this executor does not implement; auto CHARGES from solar surplus, "
                 "which may be the opposite of what was planned. See the ACTION CONTRACT note "
                 "in this module.",
@@ -930,15 +1220,121 @@ def write_heartbeat(now: datetime) -> None:
         log.error("failed to write heartbeat: %s", exc)
 
 
-def revert_best_effort() -> None:
+# What the loop is doing when a 50000 write happens, recorded with it (mode_writes.source).
+_mode_write_source = "startup"
+
+
+def revert_best_effort() -> bool:
+    """Revert to auto; True when it succeeded (or was a disarmed no-op), False on failure."""
     try:
         inv = Inverter()
         try:
             return_to_auto(inv)
         finally:
             inv.close()
+        return True
     except Exception as exc:  # noqa: BLE001
         log.error("revert_best_effort failed: %s", exc)
+        return False
+
+
+def _ticks_for(seconds: int) -> int:
+    """Consecutive loop ticks spanning `seconds` at LOOP_INTERVAL_S (the NUC runs 15 s, not the
+    60 s default, so thresholds are set in time and converted, never in raw ticks)."""
+    return max(1, -(-seconds // max(1, LOOP_INTERVAL_S)))
+
+
+# How long decide() must keep failing before an alert. A corrupt plan row is usually replaced
+# by the next replan within ~10 min, so 15 min means it isn't clearing on its own.
+DECIDE_FAIL_ALERT_TICKS = _ticks_for(int(os.environ.get("DISPATCH_DECIDE_FAIL_ALERT_S", "900")))
+
+
+def handle_decide_failure(streak: dict, exc: Exception) -> None:
+    """One failed decide() tick. Reverts to auto until a revert has
+    actually SUCCEEDED in this streak (a failed revert used to count as done, leaving the
+    previous slot's forced setpoint running), then stops re-writing (see main()'s comment on
+    owner-set modes). Alerts once per streak after DECIDE_FAIL_ALERT_TICKS ticks (15 min), since the
+    heartbeat stays fresh and no control_actions row is written, so nothing else would."""
+    global _mode_write_source
+    streak["count"] = streak.get("count", 0) + 1
+    if not streak.get("reverted"):
+        log.error("loop iteration failed: %s — falling back to auto", exc)
+        _mode_write_source = "revert:decide_failed"
+        streak["reverted"] = revert_best_effort()
+    else:
+        log.error("loop iteration still failing (%s) — already reverted, not re-writing", exc)
+    if streak["count"] >= DECIDE_FAIL_ALERT_TICKS and not streak.get("alerted"):
+        state = ("reverted to auto" if streak["reverted"]
+                 else "the revert to auto has ALSO failed, so the inverter may still be forced")
+        notify.send(
+            "Solinteg: dispatch loop failing",
+            f"The dispatch loop has failed to decide an action for "
+            f"~{streak['count'] * LOOP_INTERVAL_S / 60:.0f} min ({exc}); {state}. Check solinteg-dispatch's journal on the NUC.",
+            priority=notify.PRIORITY_HIGH if streak["reverted"] else notify.PRIORITY_URGENT,
+            tags=["warning"])
+        streak["alerted"] = True
+
+
+# How long the disarmed readback/revert may keep failing before an URGENT alert.
+DISARMED_CHECK_ALERT_TICKS = _ticks_for(int(os.environ.get("DISPATCH_DISARMED_CHECK_ALERT_S", "600")))
+
+
+def last_logged_armed(con: sqlite3.Connection):
+    """Was the most recent control_actions row written by an ARMED loop? None when unknown
+    (no rows, or the table is unreadable)."""
+    try:
+        row = con.execute("SELECT armed FROM control_actions ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    return None if row is None else bool(row[0])
+
+
+def ensure_general_while_disarmed(state: dict) -> None:
+    """Disarmed only, until it succeeds once per process: read 50000 and, if the inverter is in
+    EMS BattCtrl (0x303, the only mode this loop forces), force it back to General
+    (force_return_to_auto is exempt from the arm switch). Any other mode is left alone: it was
+    set by hand, and disarmed means hands off. Disarming restarts this loop, and without this the
+    only revert is the armed instance's shutdown write; if that failed, the inverter would stay
+    forced indefinitely while the owner believed control was disarmed. One read per process when
+    all is well.
+
+    Only after an ARMED run: main() sets state["prev_armed"] from the last logged decision before
+    this process started. False (the previous loop was disarmed too, e.g. an install that has
+    never armed, perhaps evaluating this controller next to another one that uses EMS mode)
+    means this never touches the inverter, as disarmed mode promises."""
+    if state.get("confirmed"):
+        return
+    if state.get("prev_armed") is False:
+        state["confirmed"] = True
+        return
+    try:
+        inv = Inverter()
+        try:
+            mode = inv.work_mode()
+            if mode == WORK_MODE_EMS_BATTCTRL:
+                log.warning("disarmed but inverter is in EMS BattCtrl (0x%X) — forcing General", mode)
+                force_return_to_auto(inv)
+                notify.send(
+                    "Solinteg: inverter was left forced after disarm",
+                    f"Control is disarmed but the inverter was still in EMS BattCtrl (0x{mode:X}), "
+                    f"so the armed loop's shutdown revert must have failed. Returned it to General "
+                    f"(self-use).",
+                    priority=notify.PRIORITY_HIGH, tags=["warning"])
+        finally:
+            inv.close()
+        state["confirmed"] = True
+    except Exception as exc:  # noqa: BLE001
+        state["failures"] = state.get("failures", 0) + 1
+        log.error("disarmed mode check failed (%d): %s", state["failures"], exc)
+        if state["failures"] >= DISARMED_CHECK_ALERT_TICKS and not state.get("alerted"):
+            notify.send(
+                "Solinteg: can't confirm the inverter is in self-use",
+                f"Control is disarmed, but for ~{state['failures'] * LOOP_INTERVAL_S / 60:.0f} min the loop "
+                f"could neither "
+                f"read nor reset the inverter's work mode ({exc}). It may still be in a forced "
+                f"charge/discharge/hold. Check it in the inverter app.",
+                priority=notify.PRIORITY_URGENT, tags=["rotating_light"])
+            state["alerted"] = True
 
 
 # ── The apply half ───────────────────────────────────────────────────────────────────────────
@@ -1115,7 +1511,12 @@ def apply_decision(con: sqlite3.Connection, slot_time, action: str, power_w: int
                 inv = Inverter()
             apply_target(inv, applied_action, applied_power)
         loop_in_auto = applied_action in AUTO_MODE_ACTIONS
-        log_action(con, slot_time, applied_action, applied_power, outcome, detail, detail_json=numbers)
+        # A failed telemetry write here must not be treated as a failed apply: that used to
+        # revert a setpoint that was applied fine, costing a flash write.
+        try:
+            log_action(con, slot_time, applied_action, applied_power, outcome, detail, detail_json=numbers)
+        except Exception as exc_log:  # noqa: BLE001
+            log.error("log_action failed after a successful apply: %s", exc_log)
         log.info("slot=%s action=%s power=%dW armed=%s -> %s%s",
                   slot_time, applied_action, applied_power, ARMED, outcome,
                   f" ({detail})" if detail else "")
@@ -1143,10 +1544,14 @@ def apply_decision(con: sqlite3.Connection, slot_time, action: str, power_w: int
 
 
 def main() -> None:
+    global _mode_write_source
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     con = init_db(DB_PATH)
-    log.info("Dispatch loop starting. ARMED=%s HOLD=%s FOLLOW=%s interval=%ds reassert=%ds",
-              ARMED, HOLD_ENABLED, DISCHARGE_FOLLOW, LOOP_INTERVAL_S, REASSERT_S)
+    # Every real 50000 write lands in mode_writes, tagged with what the loop was doing.
+    inverter_control.MODE_WRITE_HOOK = lambda mode: record_mode_write(con, mode, _mode_write_source)
+    log.info("Dispatch loop starting. ARMED=%s HOLD=%s FOLLOW=%s EMULATION=%s gap<=%.0fmin "
+             "budget=%d/day interval=%ds reassert=%ds", ARMED, HOLD_ENABLED, DISCHARGE_FOLLOW,
+             AUTO_EMULATION, EMULATE_GAP_MAX_MIN, MODE_WRITE_BUDGET, LOOP_INTERVAL_S, REASSERT_S)
     if not ARMED:
         log.warning("Running DISARMED — decisions are computed and logged to "
                      "control_actions, but no register is actually written. "
@@ -1167,8 +1572,10 @@ def main() -> None:
     # write registers — on every single 60s tick forever, which once armed means repeatedly
     # stomping any mode the owner set by hand via the inverter's own app. One revert per
     # failure streak is enough; the fail-safe state doesn't need re-asserting on a timer any
-    # more than a normal idle slot does (see the reassert comment below).
-    decide_failure_reverted = False
+    # more than a normal idle slot does (see the reassert comment below). handle_decide_failure
+    # keeps the streak state: count, reverted (only once a revert really succeeded), alerted.
+    decide_failure: dict = {}
+    disarmed_check: dict = {"prev_armed": last_logged_armed(con)}
     stop = {"flag": False}
 
     def _request_shutdown(*_args):
@@ -1179,6 +1586,9 @@ def main() -> None:
 
     while not stop["flag"]:
         iteration_now = datetime.now(UTC)
+        refresh_full_charge_due(con, iteration_now)
+        if not ARMED:
+            ensure_general_while_disarmed(disarmed_check)
         try:
             slot_time, action, power_w, expected_soc_kwh, solar_skip, detail, numbers = decide(con, iteration_now)
             # decide() just succeeded — any prior failure streak is over. Reset last_target
@@ -1186,14 +1596,37 @@ def main() -> None:
             # revert already forced auto, so whatever decide() computes now (even if it's the
             # exact same target as before the streak) must still be applied, not skipped
             # because it happens to equal a last_target from before the forced revert.
-            if decide_failure_reverted:
-                decide_failure_reverted = False
+            if decide_failure:
+                decide_failure = {}
                 last_target = None
             effective_action, effective_power, solar_skipped_now = effective_target(
                 action, power_w, solar_skip)
+            # Mode-write budget (see AUTO_EMULATION). in_ems: the loop itself left the inverter
+            # in EMS, so an auto-bound tick would cost a 50000 write. A bug here must degrade to
+            # the pre-2026-11-04 behaviour (plain auto), never into the decide-failure path.
+            in_ems = (not loop_in_auto and last_target is not None
+                      and last_target[1] not in AUTO_MODE_ACTIONS)
+            try:
+                writes_today = mode_writes_today(con, iteration_now)
+                effective_action, effective_power, why_emulation = resolve_emulation(
+                    effective_action, effective_power, in_ems, numbers, writes_today,
+                    read_live_reading(iteration_now), read_live_soc_pct(iteration_now))
+                if effective_action == "emulate":
+                    action, power_w = "emulate", effective_power
+                    expected_soc_kwh, solar_skipped_now = None, False
+                if why_emulation:
+                    detail = f"{detail}; {why_emulation}" if detail else why_emulation
+                if (loop_in_auto and effective_action not in AUTO_MODE_ACTIONS
+                        and MODE_WRITE_BUDGET_SCOPE == "all"
+                        and 0 < MODE_WRITE_BUDGET <= writes_today):
+                    numbers["over_budget"] = 1  # entering EMS anyway: see AUTO_EMULATION
+            except Exception as exc:  # noqa: BLE001
+                log.warning("mode-write budget step failed (%s) — plain behaviour this tick", exc)
             target = (slot_time, effective_action, effective_power)
             due_for_reassert = (time.monotonic() - last_write_monotonic) >= REASSERT_S
+
             if needs_apply(target, last_target, effective_action, effective_power, due_for_reassert):
+                _mode_write_source = f"apply:{effective_action}"
                 outcome, loop_in_auto = apply_decision(
                     con, slot_time, action, power_w, expected_soc_kwh, solar_skipped_now,
                     detail, numbers, loop_in_auto)
@@ -1206,14 +1639,9 @@ def main() -> None:
             # decide() itself failed (e.g. a corrupt dispatch_json row) — we don't know
             # the intended action, but we must not leave a previous slot's forced setpoint
             # running indefinitely just because this iteration couldn't compute a new one.
-            # Only revert on the FIRST failure of a streak — see decide_failure_reverted's
+            # Revert until one revert succeeds, then stop — see handle_decide_failure and decide_failure's
             # definition above for why a persistent failure must not re-revert every tick.
-            if not decide_failure_reverted:
-                log.error("loop iteration failed: %s — falling back to auto", exc)
-                revert_best_effort()
-                decide_failure_reverted = True
-            else:
-                log.error("loop iteration still failing (%s) — already reverted, not re-writing", exc)
+            handle_decide_failure(decide_failure, exc)
 
         # Always touched, success or failure — see write_heartbeat's docstring.
         write_heartbeat(datetime.now(UTC))
@@ -1224,6 +1652,7 @@ def main() -> None:
             time.sleep(1)
 
     log.info("Shutting down — reverting to auto.")
+    _mode_write_source = "revert:shutdown"
     revert_best_effort()
 
 

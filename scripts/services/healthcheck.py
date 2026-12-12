@@ -75,9 +75,12 @@ Environment (beyond notify.py's own NTFY_*):
   PROBE_READY_MIN_SAMPLES       min readings in the window to trust min/max (default 30)
   POLLER_STALE_S                readings table max age before flagging (default 300 — 10x
                                 the poller's 30 s interval)
-  WEATHER_STALE_S               weather table max age before flagging (default 1800 — the
-                                station's own upload cadence varies more than the poll
-                                interval, so this needs more slack than the poller's)
+  WEATHER_STALE_S               weather table max age (last row WITH a temperature) before
+                                flagging (default 43200 = 12 h). The
+                                station drives no dispatch decision, only the load forecast's
+                                14-day cold-snap scaling and offline analyses, so only a
+                                long outage is worth a push. Re-pushes weekly, not every 4 h
+                                (ALERT_COOLDOWN_BY_KEY).
   CONTROL_ERROR_WINDOW_S        how far back to look for error_reverted/error_revert_failed
                                 rows (default 900)
   DISK_FREE_MIN_PCT            minimum free space on / before alerting (default 10) - a full
@@ -92,6 +95,10 @@ Environment (beyond notify.py's own NTFY_*):
                                 re-scale (default 4; size it against your battery, see the check)
   SOC_COLLAPSE_FLOOR_PCT       SoC below which the battery is clearly under its floor
                                 (default SOLINTEG_SOC_FLOOR_PCT - 3)
+  SOLINTEG_MODE_WRITE_BUDGET   check_mode_write_budget: once-a-day notice when the working mode
+                               (50000, flash) changes more often than this today (default 10;
+                               0 = off). Only while SOLINTEG_AUTO_EMULATION=1, as in the loop
+  SOLINTEG_MODE_WRITE_BUDGET_SCOPE  "general" (default): count only changes INTO General; "all"
   INVERTER_DHCP_UNIT           systemd unit serving the inverter's DHCP lease, if you run one
                                 (e.g. dnsmasq on the isolated link in deploy/network-isolation/).
                                 Default empty = check_inverter_dhcp off
@@ -119,6 +126,9 @@ log = logging.getLogger("solinteg.healthcheck")
 DB_PATH = os.environ.get("TELEMETRY_DB_PATH", "/opt/solinteg/telemetry.db")
 STATE_PATH = os.environ.get("HEALTHCHECK_STATE_PATH", "/opt/solinteg/healthcheck-state.json")
 ALERT_COOLDOWN_S = int(os.environ.get("HEALTHCHECK_ALERT_COOLDOWN_S", "14400"))
+# Per-key re-push interval for issues that cost nothing urgent. weather_stale: a multi-day
+# station outage would otherwise re-push every 4 h while affecting no dispatch decision.
+ALERT_COOLDOWN_BY_KEY = {"weather_stale": 7 * 86400}
 # How long an issue must stay ABSENT before it counts as resolved. Must be comfortably longer
 # than the gap between recurrences of a flapping fault, or the state entry gets dropped between
 # blips and every blip reads as a brand-new issue (see the resolve sweep in main()). The default
@@ -126,7 +136,7 @@ ALERT_COOLDOWN_S = int(os.environ.get("HEALTHCHECK_ALERT_COOLDOWN_S", "14400"))
 # worth an all-clear.
 RESOLVE_QUIET_S = int(os.environ.get("HEALTHCHECK_RESOLVE_QUIET_S", "10800"))
 POLLER_STALE_S = int(os.environ.get("POLLER_STALE_S", "300"))
-WEATHER_STALE_S = int(os.environ.get("WEATHER_STALE_S", "1800"))
+WEATHER_STALE_S = int(os.environ.get("WEATHER_STALE_S", "43200"))
 CONTROL_ERROR_WINDOW_S = int(os.environ.get("CONTROL_ERROR_WINDOW_S", "900"))
 # Second-weather-tier liveness probe (check_weather_fallback_dead). Daily, not tighter: the rot
 # it catches lasts weeks, while each probe makes thredds.met.no subset a multi-GB NetCDF
@@ -148,6 +158,9 @@ PLAN_GRACE_AFTER_MIDNIGHT_S = int(os.environ.get("PLAN_GRACE_AFTER_MIDNIGHT_S", 
 # 24 slots = 6 h.
 SOLAR_SOURCE_LOOKAHEAD_SLOTS = int(os.environ.get("SOLAR_SOURCE_LOOKAHEAD_SLOTS", "24"))
 # Only judge a run that is actually current; an old one means a different check's problem.
+# Newest plan older than this = the web app/timers have stopped producing plans. dispatch_loop
+# idles on a plan older than DISPATCH_MAX_PLAN_AGE_S (45 min); this alerts a little later.
+PLAN_STALE_ALERT_S = int(os.environ.get("PLAN_STALE_ALERT_S", "3600"))
 SOLAR_SOURCE_MAX_RUN_AGE_S = int(os.environ.get("SOLAR_SOURCE_MAX_RUN_AGE_S", "3600"))
 # Mirrors lib/solar-forecast-cache.ts's own CACHE_PATH default — same file, read from the other
 # side. healthcheck.py runs as the app's own service user, so this needs no elevated access.
@@ -180,6 +193,14 @@ SOC_COLLAPSE_SPAN_S = int(os.environ.get("SOC_COLLAPSE_SPAN_S", "120"))
 SOC_COLLAPSE_DROP_PCT = float(os.environ.get("SOC_COLLAPSE_DROP_PCT", "4"))
 SOC_COLLAPSE_FLOOR_PCT = float(os.environ.get(
     "SOC_COLLAPSE_FLOOR_PCT", str(float(os.environ.get("SOLINTEG_SOC_FLOOR_PCT", "8")) - 3)))
+# check_mode_write_budget: same env vars and defaults as dispatch_loop.py's budget. Only alerts
+# once emulation executes ("1"): in "shadow"/"0" the loop still switches modes freely by design,
+# and a daily push about it would be noise.
+MODE_WRITE_BUDGET = int(os.environ.get("SOLINTEG_MODE_WRITE_BUDGET", "10"))
+AUTO_EMULATION = os.environ.get("SOLINTEG_AUTO_EMULATION", "shadow")
+# "general": count only changes INTO General (0x101); EMS-mode values (0x301-0x303) are not
+# stored in flash (Solinteg support). "all": every change. Same as dispatch_loop's scope.
+MODE_WRITE_BUDGET_SCOPE = os.environ.get("SOLINTEG_MODE_WRITE_BUDGET_SCOPE", "general")
 ORACLE_REVIEW_MIN_DAYS = int(os.environ.get("ORACLE_REVIEW_MIN_DAYS", "16"))
 # Default 0 = OFF, deliberately: this is a "go run this probe" nag, and the question it scouts
 # for has already been answered once on the reference deployment (see MODBUS.md). Opt in by
@@ -300,16 +321,24 @@ def check_inverter_dhcp(unit: str = INVERTER_DHCP_UNIT):
 
 
 def check_weather_stale(con: sqlite3.Connection, now: datetime):
-    latest = safe_scalar(con, "SELECT MAX(timestamp) FROM weather")
+    # Keyed on the last row WITH a value, not the last row: the Ecowitt cloud has been seen
+    # posting fresh observation times with every field NaN (stored NULL) for hours, which a plain
+    # MAX(timestamp) would count as recovered.
+    latest = safe_scalar(con, "SELECT MAX(timestamp) FROM weather WHERE temp_c IS NOT NULL")
     if latest is None:
+        if safe_scalar(con, "SELECT MAX(timestamp) FROM weather") is not None:
+            return ("weather_stale", notify.PRIORITY_LOW, "Solinteg: weather data is stale",
+                    "The weather table has rows but none with a temperature. Check the Ecowitt "
+                    "outdoor sensor and solinteg-weather.")
         return ("weather_no_data", notify.PRIORITY_LOW, "Solinteg: no weather data yet",
                 "The weather table is empty — has solinteg-weather ever run successfully?")
     age = (now - datetime.fromisoformat(latest)).total_seconds()
     if age > WEATHER_STALE_S:
         return ("weather_stale", notify.PRIORITY_LOW, "Solinteg: weather data is stale",
-                f"Last weather reading was {age:.0f}s ago. Non-urgent — the solar forecast "
-                f"just falls back to climatology until this recovers. Check solinteg-weather "
-                f"and the Ecowitt station/cloud API.")
+                f"No weather station reading for {age / 3600:.1f} h. Battery planning is "
+                f"unaffected (it uses the Open-Meteo forecast); only the load forecast's "
+                f"cold-snap scaling, a 14-day station mean, has a gap. Check the Ecowitt "
+                f"outdoor sensor's batteries/range. Repeats weekly while it lasts.")
     return None
 
 
@@ -348,7 +377,7 @@ def check_solar_source_degraded(con: sqlite3.Connection, now: datetime):
     except (TypeError, ValueError):
         return None
     if age > SOLAR_SOURCE_MAX_RUN_AGE_S:
-        return None  # a stale plan is check_todays_plan's alert; don't double-report it here
+        return None  # a stale plan is check_todays_plan's stale_plan alert; don't double-report it here
     try:
         slots = json.loads(inputs_json)[:SOLAR_SOURCE_LOOKAHEAD_SLOTS]
     except (ValueError, TypeError):
@@ -416,7 +445,7 @@ def check_solar_cache_write_broken(con: sqlite3.Connection, now: datetime):
     except (TypeError, ValueError):
         return None
     if age > SOLAR_SOURCE_MAX_RUN_AGE_S:
-        return None  # a stale plan is check_todays_plan's alert; don't double-report it here
+        return None  # a stale plan is check_todays_plan's stale_plan alert; don't double-report it here
     try:
         slots = json.loads(inputs_json)[:1]
     except (ValueError, TypeError):
@@ -741,6 +770,55 @@ def check_soc_collapse(con: sqlite3.Connection, now: datetime):
     return None
 
 
+def check_mode_write_budget(con: sqlite3.Connection, now: datetime):
+    """Has the inverter's working mode (50000, flash-backed) changed more than the daily budget
+    today?
+
+    Counted from the poller's readback in `readings`, independently of dispatch_loop's own
+    mode_writes counter, so it also catches what that counter cannot see: watchdog reverts,
+    manual changes in the inverter's app, the inverter changing mode by itself, and a bug in the
+    budget logic. Solinteg recommends <= 10 writes/day (MODBUS.md). Before the budget existed
+    this would have fired nearly every day on the reference deployment (~37/day). The breakdown by
+    source from mode_writes, when that table exists, says which path spent the writes.
+
+    A once-per-day notice (one-shot keyed by the Stockholm date), not a standing issue: the
+    count runs from midnight, so once over it stays over until midnight, and the 4-h cooldown
+    re-push plus the "resolved" notice would add nothing new.
+    """
+    if MODE_WRITE_BUDGET <= 0 or AUTO_EMULATION != "1":
+        return None
+    local = now.astimezone(STOCKHOLM)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    try:
+        modes = [m for (m,) in con.execute(
+            "SELECT work_mode_raw FROM readings WHERE timestamp >= ? AND timestamp <= ? "
+            "AND work_mode_raw IS NOT NULL ORDER BY timestamp",
+            (midnight.isoformat(), now.isoformat())).fetchall()]
+    except sqlite3.Error:
+        return None
+    general_only = MODE_WRITE_BUDGET_SCOPE != "all"
+    changes = sum(1 for a, b in zip(modes, modes[1:])
+                  if a != b and (not general_only or b == 0x101))
+    if changes <= MODE_WRITE_BUDGET:
+        return None
+    try:
+        by_source = con.execute(
+            "SELECT source, COUNT(*) FROM mode_writes WHERE timestamp >= ?"
+            + (" AND mode = 257" if general_only else "")
+            + " GROUP BY source ORDER BY COUNT(*) DESC", (midnight.isoformat(),)).fetchall()
+        sources = ", ".join(f"{s} {n}" for s, n in by_source) or "none recorded by the loop"
+    except sqlite3.Error:
+        sources = "mode_writes table missing"
+    return (ONESHOT_PREFIX + "mode_write_budget:" + local.date().isoformat(),
+            f"Solinteg: working mode changed {changes} times today"
+            + (" into General" if general_only else "") + f" (budget {MODE_WRITE_BUDGET})",
+            f"Register 50000 is stored in flash and Solinteg recommends at most "
+            f"{MODE_WRITE_BUDGET} writes a day. Counted from the inverter's own readback since "
+            f"midnight: {changes}. Loop-recorded writes by source: {sources}. More changes than "
+            f"recorded writes means something outside the loop (watchdog, the inverter app, the "
+            f"inverter itself) is switching modes. (Sent at most once a day.)")
+
+
 def check_todays_plan(con: sqlite3.Connection, today: str, now: datetime):
     # Both rows only exist once the FIRST dashboard render after Stockholm midnight has
     # logged the new day's snapshot + plan (solinteg-telemetry.timer runs a few minutes past
@@ -762,6 +840,17 @@ def check_todays_plan(con: sqlite3.Connection, today: str, now: datetime):
                 "Solinteg: no battery plan today",
                 f"No optimizer_runs row for {today} yet — check solinteg-web and the hourly "
                 f"solinteg-telemetry timer.")
+    newest = safe_scalar(con, "SELECT MAX(logged_at) FROM optimizer_runs WHERE price_date = ?", (today,))
+    try:
+        age = (now - datetime.fromisoformat(newest)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    if age > PLAN_STALE_ALERT_S:
+        return ("stale_plan", notify.PRIORITY_HIGH,
+                "Solinteg: battery plan has stopped updating",
+                f"The newest plan for {today} is {age / 60:.0f} min old. The dispatch loop has "
+                f"stopped acting on it (it idles in self-use past 45 min), so this costs "
+                f"arbitrage, not safety. Check solinteg-web and its timers.")
     return None
 
 
@@ -1065,7 +1154,7 @@ def save_state(state: dict) -> None:
     common.write_json_atomic(STATE_PATH, state)
 
 
-def should_alert(prior, fingerprint: str, now: datetime):
+def should_alert(prior, fingerprint: str, now: datetime, cooldown_s: int | None = None):
     """Does this occurrence of an already-known issue warrant another push? -> (bool, reason).
 
     Three ways through, in priority order:
@@ -1094,7 +1183,7 @@ def should_alert(prior, fingerprint: str, now: datetime):
     if was is not None and was != fingerprint:
         return True, f"reclassified {was} -> {fingerprint}"
     quiet = (now - datetime.fromisoformat(prior["last_alert"])).total_seconds()
-    if quiet >= ALERT_COOLDOWN_S:
+    if quiet >= (ALERT_COOLDOWN_S if cooldown_s is None else cooldown_s):
         return True, f"still unresolved after {quiet / 3600:.1f} h"
     return False, f"last alerted {prior['last_alert']}"
 
@@ -1122,7 +1211,8 @@ def main() -> int:
         try:
             issues = run_checks(con, now)
             oneshots = [n for n in (guarded("oracle_review_ready", lambda: oracle_review_ready(con)),
-                                    guarded("probe_conditions_ready", lambda: probe_conditions_ready(con, now)))
+                                    guarded("probe_conditions_ready", lambda: probe_conditions_ready(con, now)),
+                                    guarded("mode_write_budget", lambda: check_mode_write_budget(con, now)))
                         if n is not None]
             # guarded() turns a crash into a 5-tuple issue; one-shots are 3-tuples.
             issues += [n for n in oneshots if len(n) == 5]
@@ -1147,7 +1237,7 @@ def main() -> int:
         fingerprint = issue[4] if len(issue) > 4 else str(severity)
         seen_keys.add(key)
         prior = state.get(key)
-        alert, reason = should_alert(prior, fingerprint, now)
+        alert, reason = should_alert(prior, fingerprint, now, ALERT_COOLDOWN_BY_KEY.get(key))
         delivered = False
         if alert:
             delivered = notify.send(title, message, priority=severity)

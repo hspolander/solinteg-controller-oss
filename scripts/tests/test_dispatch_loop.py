@@ -739,5 +739,524 @@ class ApplyDecisionFollowTests(ApplyDecisionTests):
         self.assertIn("drift", self.replans)
 
 
+class EmulationChoiceTests(unittest.TestCase):
+    """The budget arithmetic. The rule that matters most: never leave EMS without budget to come
+    back, so the budget can only run out while in EMS (cheap), never in auto before a charge.
+    Pinned to scope "all" unless a test says otherwise; the general scope has its own tests."""
+
+    def setUp(self):
+        self._orig_scope = dl.MODE_WRITE_BUDGET_SCOPE
+        dl.MODE_WRITE_BUDGET_SCOPE = "all"
+
+    def tearDown(self):
+        dl.MODE_WRITE_BUDGET_SCOPE = self._orig_scope
+
+    def test_short_gap_is_emulated_regardless_of_budget(self):
+        self.assertEqual(dl.emulation_choice(15, True, 0, budget=10, gap_max_min=30)[0], "emulate")
+
+    def test_the_cutoff_is_inclusive(self):
+        self.assertEqual(dl.emulation_choice(30, True, 0, budget=10, gap_max_min=30)[0], "emulate")
+
+    def test_long_gap_with_budget_for_the_round_trip_goes_auto(self):
+        self.assertEqual(dl.emulation_choice(90, True, 8, budget=10, gap_max_min=30)[0], "auto")
+
+    def test_long_gap_without_budget_to_return_is_emulated(self):
+        choice, why = dl.emulation_choice(90, True, 9, budget=10, gap_max_min=30)
+        self.assertEqual(choice, "emulate")
+        self.assertIn("9 of 10", why)
+
+    def test_no_ems_later_today_needs_only_the_write_out(self):
+        self.assertEqual(dl.emulation_choice(600, False, 9, budget=10, gap_max_min=30)[0], "auto")
+
+    def test_open_ended_gap_needs_only_the_write_out(self):
+        self.assertEqual(dl.emulation_choice(None, False, 9, budget=10, gap_max_min=30)[0], "auto")
+        self.assertEqual(dl.emulation_choice(None, False, 10, budget=10, gap_max_min=30)[0], "emulate")
+
+    def test_zero_budget_disables_the_budget_but_not_the_gap_rule(self):
+        self.assertEqual(dl.emulation_choice(90, True, 50, budget=0, gap_max_min=30)[0], "auto")
+        self.assertEqual(dl.emulation_choice(10, True, 50, budget=0, gap_max_min=30)[0], "emulate")
+
+    def test_a_simulated_day_never_exceeds_the_budget(self):
+        # Alternating 60-min auto gaps between EMS stints all day: leaves only while it can return.
+        writes, in_ems = 1, True  # entered EMS once this morning
+        for _ in range(30):
+            if in_ems:
+                if dl.emulation_choice(60, True, writes, budget=10, gap_max_min=30,
+                                       scope="all")[0] == "auto":
+                    writes += 1
+                    in_ems = False
+            else:
+                writes += 1  # back into EMS for the next stint
+                in_ems = True
+        self.assertLessEqual(writes, 10)
+
+    def test_general_scope_needs_only_the_write_out(self):
+        # The way back into EMS (0x303) is not stored in flash, so it is not budgeted.
+        self.assertEqual(dl.emulation_choice(90, True, 9, budget=10, gap_max_min=30,
+                                             scope="general")[0], "auto")
+        self.assertEqual(dl.emulation_choice(90, True, 10, budget=10, gap_max_min=30,
+                                             scope="general")[0], "emulate")
+
+    def test_general_scope_simulated_day_spends_at_most_the_budget_on_general(self):
+        general, in_ems = 0, True
+        for _ in range(30):
+            if in_ems:
+                if dl.emulation_choice(60, True, general, budget=10, gap_max_min=30,
+                                       scope="general")[0] == "auto":
+                    general += 1
+                    in_ems = False
+            else:
+                in_ems = True  # free
+        self.assertEqual(general, 10)
+
+
+class AutoGapTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = (dl.DISCHARGE_FOLLOW, dl.HOLD_ENABLED)
+        dl.DISCHARGE_FOLLOW, dl.HOLD_ENABLED = "1", True
+
+    def tearDown(self):
+        dl.DISCHARGE_FOLLOW, dl.HOLD_ENABLED = self._orig
+
+    @staticmethod
+    def plan(actions, start="2026-01-15T10:00:00"):
+        t0 = stockholm(start)
+        out = []
+        for i, a in enumerate(actions):
+            slot = {"startTime": (t0 + timedelta(minutes=15 * i)).strftime("%Y-%m-%dT%H:%M:%S"),
+                    "action": a if a != "follow" else "discharge", "socAfter": 15.0}
+            if a == "follow":
+                slot["gridKwh"] = 0.0
+            elif a == "discharge":
+                slot["gridKwh"] = -1.0  # a sale: stays in EMS
+            elif a == "hold":
+                slot.update(action="idle", loadFromGridKwh=0.5)
+            out.append(slot)
+        return out
+
+    def test_gap_runs_to_the_next_ems_slot(self):
+        plan = self.plan(["charge", "idle", "idle", "charge"])
+        now = stockholm("2026-01-15T10:15:00").astimezone(UTC)  # start of slot 1
+        self.assertEqual(dl.auto_gap(plan, 1, now), (30.0, True))
+
+    def test_partway_through_a_slot_counts_only_the_remaining_time(self):
+        plan = self.plan(["charge", "idle", "charge"])
+        now = stockholm("2026-01-15T10:20:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now)[0], 10.0)
+
+    def test_follow_slots_are_part_of_the_gap_and_holds_end_it(self):
+        plan = self.plan(["charge", "follow", "follow", "hold"])
+        now = stockholm("2026-01-15T10:15:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now)[0], 30.0)
+
+    def test_holds_do_not_end_the_gap_when_hold_is_off(self):
+        dl.HOLD_ENABLED = False
+        plan = self.plan(["charge", "idle", "hold", "charge"])
+        now = stockholm("2026-01-15T10:15:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now)[0], 30.0)
+
+    def test_a_live_guard_inside_a_planned_ems_slot_gaps_only_to_the_slot_end(self):
+        # Slot 1 is a planned hold that a live solar surplus turns into auto; the next EMS slot
+        # is hours away, but the guard flips back when the surplus dips, so this is a short gap
+        # (emulated), not a long one worth a write of General.
+        plan = self.plan(["charge", "hold"] + ["idle"] * 12 + ["charge"])
+        now = stockholm("2026-01-15T10:20:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now), (10.0, True))
+        for kind in ("discharge", "charge"):
+            plan = self.plan(["idle", kind] + ["idle"] * 12 + ["charge"])
+            self.assertEqual(dl.auto_gap(plan, 1, now)[0], 10.0, kind)
+
+    def test_a_follow_slot_is_not_a_live_guard_deviation(self):
+        plan = self.plan(["charge", "follow", "idle", "charge"])
+        now = stockholm("2026-01-15T10:20:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now)[0], 25.0)
+
+    def test_no_ems_slot_ahead_is_open_ended(self):
+        plan = self.plan(["charge", "idle", "idle"])
+        now = stockholm("2026-01-15T10:15:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now), (None, False))
+
+    def test_next_ems_slot_tomorrow_is_flagged_as_not_today(self):
+        plan = self.plan(["charge", "idle", "idle", "charge"], start="2026-01-15T23:15:00")
+        now = stockholm("2026-01-15T23:30:00").astimezone(UTC)
+        self.assertEqual(dl.auto_gap(plan, 1, now), (30.0, False))
+
+
+class ResolveEmulationTests(unittest.TestCase):
+    LIVE = (200.0, 1500.0)  # pv, house load -> +1300 W discharge
+
+    def resolve(self, action="idle", power=0, in_ems=True, gap=15.0, ahead=1, writes=2,
+                live=LIVE, soc=50.0, mode="1"):
+        numbers = {"auto_gap_min": gap, "ems_ahead_today": ahead}
+        out = dl.resolve_emulation(action, power, in_ems, numbers, writes, live, soc, mode=mode)
+        return out, numbers
+
+    def test_short_gap_in_ems_becomes_emulate_with_a_load_following_setpoint(self):
+        (action, power, why), numbers = self.resolve()
+        self.assertEqual((action, power), ("emulate", 1300))
+        self.assertEqual(numbers["emulation"], "emulate")
+        self.assertEqual(numbers["mode_writes_today"], 2)
+
+    def test_pv_surplus_gives_a_charge_setpoint(self):
+        (action, power, _), _ = self.resolve(live=(3000.0, 800.0))
+        self.assertEqual((action, power), ("emulate", -2200))
+
+    def test_off_changes_nothing(self):
+        (action, power, why), numbers = self.resolve(mode="0")
+        self.assertEqual((action, power, why), ("idle", 0, ""))
+        self.assertNotIn("emulation", numbers)
+
+    def test_from_auto_or_an_unknown_state_nothing_is_second_guessed(self):
+        (action, _, _), _ = self.resolve(in_ems=False)
+        self.assertEqual(action, "idle")
+
+    def test_follow_is_auto_bound_too(self):
+        (action, _, _), _ = self.resolve(action="follow")
+        self.assertEqual(action, "emulate")
+
+    def test_a_normal_forced_action_passes_through(self):
+        (action, power, _), numbers = self.resolve(action="charge", power=3000)
+        self.assertEqual((action, power), ("charge", 3000))
+        self.assertNotIn("emulation", numbers)
+
+    def test_a_charge_the_inverter_would_refuse_at_the_ceiling_is_emulated(self):
+        (action, _, _), _ = self.resolve(action="charge", power=3000, soc=ic.SOC_CEILING_PCT)
+        self.assertEqual(action, "emulate")
+
+    def test_a_charge_past_98_passes_through_when_a_full_charge_is_due(self):
+        ic.set_full_charge_due(True)
+        try:
+            (action, power, _), _ = self.resolve(action="charge", power=3000, soc=ic.SOC_CEILING_PCT)
+        finally:
+            ic.set_full_charge_due(False)
+        self.assertEqual((action, power), ("charge", 3000))
+
+    def test_long_gap_with_budget_goes_auto(self):
+        (action, _, why), numbers = self.resolve(gap=120.0)
+        self.assertEqual(action, "idle")
+        self.assertEqual(numbers["emulation"], "auto")
+        self.assertIn("switching to auto", why)
+
+    def test_long_gap_without_budget_is_emulated(self):
+        # writes=10: under the default "general" scope only the write out is budgeted, so 9
+        # would still leave (see EmulationChoiceTests for the "all" scope's round-trip rule).
+        (action, _, _), _ = self.resolve(gap=120.0, writes=10)
+        self.assertEqual(action, "emulate")
+
+    def test_stale_live_data_goes_auto(self):
+        (action, _, why), numbers = self.resolve(live=None)
+        self.assertEqual(action, "idle")
+        self.assertEqual(numbers["emulation"], "auto")
+        self.assertIn("stale", why)
+
+    def test_under_the_floor_goes_auto(self):
+        (action, _, _), _ = self.resolve(soc=dl.SOC_FLOOR_PCT - 1)
+        self.assertEqual(action, "idle")
+
+    def test_shadow_tags_the_row_but_changes_nothing(self):
+        (action, power, why), numbers = self.resolve(mode="shadow")
+        self.assertEqual((action, power), ("idle", 0))
+        self.assertEqual(numbers["emulation"], "shadow:emulate")
+        self.assertIn("[shadow: would emulate", why)
+
+
+class ModeWritesTodayTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.con = dl.init_db(str(Path(self.tmp.name) / "t.db"))
+
+    def tearDown(self):
+        self.con.close()
+        self.tmp.cleanup()
+
+    def insert(self, when_utc: datetime):
+        self.con.execute("INSERT INTO mode_writes (timestamp, mode, source) VALUES (?, 257, 'x')",
+                         (when_utc.isoformat(),))
+
+    def test_counts_from_stockholm_midnight_not_utc_midnight(self):
+        # 2026-01-15: Stockholm midnight = 23:00 UTC the day before.
+        self.insert(datetime(2026, 1, 14, 22, 59, tzinfo=UTC))  # yesterday, local
+        self.insert(datetime(2026, 1, 14, 23, 1, tzinfo=UTC))   # today, local
+        self.insert(datetime(2026, 1, 15, 9, 0, 0, 123456, tzinfo=UTC))
+        now = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
+        self.assertEqual(dl.mode_writes_today(self.con, now), 2)
+
+    def test_record_mode_write_is_counted(self):
+        dl.record_mode_write(self.con, 771, "apply:charge")
+        self.assertEqual(dl.mode_writes_today(self.con, datetime.now(UTC), scope="all"), 1)
+
+    def test_general_scope_counts_only_writes_of_general(self):
+        dl.record_mode_write(self.con, 771, "apply:charge")
+        dl.record_mode_write(self.con, 257, "apply:idle")
+        now = datetime.now(UTC)
+        self.assertEqual(dl.mode_writes_today(self.con, now, scope="general"), 1)
+        self.assertEqual(dl.mode_writes_today(self.con, now, scope="all"), 2)
+
+
+class FullChargeDueTests(unittest.TestCase):
+    NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.con = dl.init_db(str(Path(self.tmp.name) / "t.db"))
+        self.con.execute("CREATE TABLE IF NOT EXISTS readings (timestamp TEXT NOT NULL, soc_pct REAL)")
+        ic.set_full_charge_due(False)
+
+    def tearDown(self):
+        self.con.close()
+        self.tmp.cleanup()
+        ic.set_full_charge_due(False)
+
+    def reading(self, hours_ago: float, soc: float):
+        when = self.NOW - timedelta(hours=hours_ago, microseconds=123456)
+        self.con.execute("INSERT INTO readings (timestamp, soc_pct) VALUES (?, ?)",
+                         (when.isoformat(), soc))
+
+    def test_due_when_the_window_peaked_at_98(self):
+        # The 2026-10-28..11-09 pattern: daily peaks of 94-98.9 % from a 98 % ceiling.
+        for day in range(4):
+            self.reading(24 * day + 2, 98.6)
+            self.reading(24 * day + 12, 8.0)
+        self.assertTrue(dl.full_charge_due(self.con, self.NOW))
+
+    def test_not_due_after_a_full_charge_inside_the_window(self):
+        self.reading(70, 100.0)
+        self.reading(2, 98.6)
+        self.assertFalse(dl.full_charge_due(self.con, self.NOW))
+
+    def test_a_full_charge_older_than_the_window_does_not_count(self):
+        self.reading(dl.FULL_CHARGE_INTERVAL_DAYS * 24 + 1, 100.0)
+        self.reading(2, 98.6)
+        self.assertTrue(dl.full_charge_due(self.con, self.NOW))
+
+    def test_no_readings_keeps_the_normal_ceiling(self):
+        self.assertFalse(dl.full_charge_due(self.con, self.NOW))
+
+    def test_zero_interval_disables_it(self):
+        self.reading(2, 50.0)
+        old = dl.FULL_CHARGE_INTERVAL_DAYS
+        dl.FULL_CHARGE_INTERVAL_DAYS = 0
+        try:
+            self.assertFalse(dl.full_charge_due(self.con, self.NOW))
+        finally:
+            dl.FULL_CHARGE_INTERVAL_DAYS = old
+
+    def test_refresh_sets_the_inverter_ceiling(self):
+        self.reading(2, 98.6)
+        dl.refresh_full_charge_due(self.con, self.NOW)
+        self.assertEqual(ic.soc_ceiling_pct(), 100.0)
+        self.reading(1, 100.0)
+        dl.refresh_full_charge_due(self.con, self.NOW)
+        self.assertEqual(ic.soc_ceiling_pct(), ic.SOC_CEILING_PCT)
+
+    def test_refresh_keeps_the_previous_value_on_a_db_error(self):
+        ic.set_full_charge_due(True)
+        self.con.execute("DROP TABLE readings")
+        dl.refresh_full_charge_due(self.con, self.NOW)
+        self.assertEqual(ic.soc_ceiling_pct(), 100.0)
+
+
+class EmulateActionTests(ApplyDecisionTests):
+    def test_emulate_is_an_executor_action_in_ems_mode(self):
+        self.assertIn("emulate", dl.EXECUTOR_ACTIONS)
+        self.assertNotIn("emulate", dl.AUTO_MODE_ACTIONS)
+
+    def test_apply_target_routes_emulate_to_force_emulated_auto(self):
+        calls = []
+        orig = dl.force_emulated_auto
+        dl.force_emulated_auto = lambda inv, p, soc: calls.append((p, soc))
+        try:
+            self._orig[1](object(), "emulate", -700)  # the real apply_target (setUp stubs dl's)
+        finally:
+            dl.force_emulated_auto = orig
+        self.assertEqual(calls, [(-700, dl.EMULATE_MIN_DISCHARGE_SOC_PCT)])
+
+    def test_emulate_applies_keeps_the_loop_out_of_auto_and_skips_divergence(self):
+        numbers = {}
+        outcome, in_auto = dl.apply_decision(
+            self.con, "t0", "emulate", 1300, expected_soc_kwh=None, solar_skipped_now=False,
+            detail="auto gap 15 min", numbers=numbers, loop_in_auto=False)
+        self.assertEqual(outcome, "applied")
+        self.assertFalse(in_auto)
+        self.assertEqual(self.applied, [("emulate", 1300)])
+        self.assertNotIn("soc_drift_kwh", numbers)
+
+    def test_emulate_retargets_respect_the_deadband(self):
+        last = ("t0", "emulate", 1300)
+        self.assertFalse(dl.needs_apply(("t0", "emulate", 1400), last, "emulate", 1400, False))
+        self.assertTrue(dl.needs_apply(("t0", "emulate", 2000), last, "emulate", 2000, False))
+
+
+class ApplyDecisionLoggingAfterSuccessTests(ApplyDecisionTests):
+    def test_a_logging_failure_after_a_good_apply_does_not_revert(self):
+        # Review 1.5: the setpoint was applied fine; a locked telemetry.db must not undo it
+        # (that cost a flash write and an EMS->auto->EMS bounce).
+        self.con.close()  # every log_action from here on raises
+        outcome, in_auto = dl.apply_decision(
+            self.con, "t0", "discharge", 3000, expected_soc_kwh=12.8, solar_skipped_now=False,
+            detail="", numbers={}, loop_in_auto=False)
+        self.assertNotIn(outcome, ("error_reverted", "error_revert_failed"))
+        self.assertEqual(self.applied, [("discharge", 3000)])  # no ("auto", 0) after it
+        self.con = sqlite3.connect(":memory:")
+
+
+class DecideFailureStreakTests(unittest.TestCase):
+    """Review 1.2: a failed revert must not count as done, and a long streak must alert."""
+
+    def setUp(self):
+        self.reverts = []
+        self.sent = []
+        self.revert_ok = False
+        self._orig = (dl.revert_best_effort, dl.notify.send, dl.DECIDE_FAIL_ALERT_TICKS)
+        dl.revert_best_effort = lambda: (self.reverts.append(1), self.revert_ok)[1]
+        dl.notify.send = lambda title, msg, priority=None, tags=None: self.sent.append((title, priority))
+        dl.DECIDE_FAIL_ALERT_TICKS = 3
+
+    def tearDown(self):
+        dl.revert_best_effort, dl.notify.send, dl.DECIDE_FAIL_ALERT_TICKS = self._orig
+
+    def test_a_failed_revert_is_retried_every_tick_until_one_succeeds(self):
+        streak = {}
+        dl.handle_decide_failure(streak, RuntimeError("x"))
+        dl.handle_decide_failure(streak, RuntimeError("x"))
+        self.assertEqual(len(self.reverts), 2)
+        self.revert_ok = True
+        dl.handle_decide_failure(streak, RuntimeError("x"))
+        dl.handle_decide_failure(streak, RuntimeError("x"))
+        dl.handle_decide_failure(streak, RuntimeError("x"))
+        self.assertEqual(len(self.reverts), 3)  # stops once one has succeeded
+
+    def test_a_long_streak_alerts_once_urgent_while_the_revert_keeps_failing(self):
+        streak = {}
+        for _ in range(6):
+            dl.handle_decide_failure(streak, RuntimeError("x"))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1], dl.notify.PRIORITY_URGENT)
+
+    def test_a_reverted_streak_alerts_at_high_not_urgent(self):
+        self.revert_ok = True
+        streak = {}
+        for _ in range(3):
+            dl.handle_decide_failure(streak, RuntimeError("x"))
+        self.assertEqual([p for _, p in self.sent], [dl.notify.PRIORITY_HIGH])
+
+
+class FakeModeInverter:
+    def __init__(self, mode, fail=False):
+        self.mode, self.fail, self.closed = mode, fail, False
+
+    def work_mode(self):
+        if self.fail:
+            raise RuntimeError("connect failed")
+        return self.mode
+
+    def close(self):
+        self.closed = True
+
+
+class EnsureGeneralWhileDisarmedTests(unittest.TestCase):
+    """Review 1.1: a disarmed loop must undo an EMS state the armed instance failed to revert,
+    and leave any other (hand-set) mode alone."""
+
+    def setUp(self):
+        self.forced = []
+        self.sent = []
+        self.inv = FakeModeInverter(ic.WORK_MODE_EMS_BATTCTRL)
+        self._orig = (dl.Inverter, dl.force_return_to_auto, dl.notify.send, dl.DISARMED_CHECK_ALERT_TICKS)
+        dl.Inverter = lambda: self.inv
+        dl.force_return_to_auto = lambda inv: self.forced.append(inv.mode)
+        dl.notify.send = lambda title, msg, priority=None, tags=None: self.sent.append(priority)
+        dl.DISARMED_CHECK_ALERT_TICKS = 2
+
+    def tearDown(self):
+        dl.Inverter, dl.force_return_to_auto, dl.notify.send, dl.DISARMED_CHECK_ALERT_TICKS = self._orig
+
+    def test_ems_left_behind_is_forced_back_once_and_reported(self):
+        state = {}
+        dl.ensure_general_while_disarmed(state)
+        dl.ensure_general_while_disarmed(state)
+        self.assertEqual(self.forced, [ic.WORK_MODE_EMS_BATTCTRL])
+        self.assertEqual(self.sent, [dl.notify.PRIORITY_HIGH])
+        self.assertTrue(self.inv.closed)
+
+    def test_general_or_a_hand_set_mode_is_left_alone(self):
+        for mode in (ic.WORK_MODE_GENERAL, 0x102):
+            self.inv = FakeModeInverter(mode)
+            dl.ensure_general_while_disarmed({})
+        self.assertEqual(self.forced, [])
+        self.assertEqual(self.sent, [])
+
+    def test_unreadable_inverter_retries_then_alerts_urgent_once(self):
+        self.inv = FakeModeInverter(ic.WORK_MODE_EMS_BATTCTRL, fail=True)
+        state = {}
+        for _ in range(4):
+            dl.ensure_general_while_disarmed(state)
+        self.assertEqual(self.sent, [dl.notify.PRIORITY_URGENT])
+        self.assertFalse(state.get("confirmed"))
+
+
+class ForceReturnToAutoTests(unittest.TestCase):
+    """Review 1.1: the revert to General goes through even when disarmed, and the gate closes
+    again afterwards."""
+
+    def test_writes_while_disarmed_then_regates(self):
+        writes = []
+        orig = (ic.ARMED, ic.return_to_auto)
+        ic.ARMED = False
+        ic.return_to_auto = lambda inv: writes.append(ic._writes_enabled())
+        try:
+            ic.force_return_to_auto(object())
+            self.assertEqual(writes, [True])
+            self.assertFalse(ic._writes_enabled())
+        finally:
+            ic.ARMED, ic.return_to_auto = orig
+            ic._forced_active = False
+
+
+class PlanAgeTests(unittest.TestCase):
+    """Review 1.3/1.4: a plan too old, or stamped in the future, is not acted on."""
+
+    NOW = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.con.execute("CREATE TABLE optimizer_runs (logged_at TEXT, price_date TEXT)")
+
+    def tearDown(self):
+        self.con.close()
+
+    def _log(self, minutes_ago):
+        t = (self.NOW - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+        self.con.execute("INSERT INTO optimizer_runs VALUES (?, '2026-12-11')", (t,))
+
+    def test_age_is_measured_from_the_newest_plan(self):
+        self._log(120)
+        self._log(10)
+        self.assertAlmostEqual(dl.plan_age_s(self.con, "2026-12-11", self.NOW), 600, delta=1)
+        self.assertIsNone(dl.plan_age_s(self.con, "2026-12-12", self.NOW))
+
+    def test_reason(self):
+        self.assertIsNone(dl.plan_too_old_reason(None))
+        self.assertIsNone(dl.plan_too_old_reason(20 * 60))
+        self.assertIn("min old", dl.plan_too_old_reason(dl.MAX_PLAN_AGE_S + 60))
+        self.assertIn("future", dl.plan_too_old_reason(-3600))
+        self.assertIsNone(dl.plan_too_old_reason(-60))  # small clock skew is fine
+
+
+class TicksForTests(unittest.TestCase):
+    """Alert thresholds are in time: the NUC's 15 s interval must not make them 4x faster."""
+
+    def test_converts_seconds_at_the_loop_interval(self):
+        orig = dl.LOOP_INTERVAL_S
+        try:
+            dl.LOOP_INTERVAL_S = 15
+            self.assertEqual(dl._ticks_for(900), 60)
+            dl.LOOP_INTERVAL_S = 60
+            self.assertEqual(dl._ticks_for(900), 15)
+            self.assertEqual(dl._ticks_for(61), 2)   # rounds up, never alerts early
+            self.assertEqual(dl._ticks_for(0), 1)
+        finally:
+            dl.LOOP_INTERVAL_S = orig
+
 if __name__ == "__main__":
     unittest.main()

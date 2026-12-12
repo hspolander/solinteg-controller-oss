@@ -321,6 +321,12 @@ class ShouldAlertTests(unittest.TestCase):
         self.assertFalse(alert)
         self.assertIn("last alerted", reason)
 
+    def test_a_per_key_cooldown_overrides_the_default(self):
+        """weather_stale re-pushes weekly: past the default 4 h it stays quiet, past 7 d it alerts."""
+        week = hc.ALERT_COOLDOWN_BY_KEY["weather_stale"]
+        self.assertFalse(hc.should_alert(self.prior(hc.ALERT_COOLDOWN_S + 60), "benign", NOW, week)[0])
+        self.assertTrue(hc.should_alert(self.prior(week + 60), "benign", NOW, week)[0])
+
     def test_a_changed_fingerprint_breaks_through_the_cooldown(self):
         """A benign run followed by an unconfirmed one must page immediately — otherwise the one
         case that matters is swallowed by the ongoing benign condition."""

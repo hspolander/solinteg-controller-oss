@@ -43,10 +43,12 @@ class InverterControlTestCase(unittest.TestCase):
         self._sign_patch.start()
         self._sleep_patch.start()
         ic._forced_active = False
+        ic.set_full_charge_due(False)
 
     def tearDown(self):
         mock.patch.stopall()
         ic._forced_active = False
+        ic.set_full_charge_due(False)
 
 
 class ForceChargeTests(InverterControlTestCase):
@@ -96,6 +98,21 @@ class ForceChargeTests(InverterControlTestCase):
         writes = dict(inv.client.write_calls())
         self.assertEqual(writes.get(ic.REG_WORK_MODE), ic.WORK_MODE_GENERAL)
         self.assertNotIn(ic.REG_PRIORITY, writes)  # never entered the charge setup path
+        self.assertFalse(ic._forced_active)
+
+    def test_a_due_full_charge_lifts_the_ceiling_to_100(self):
+        ic.set_full_charge_due(True)
+        inv = make_inverter(soc_pct=ic.SOC_CEILING_PCT + 0.5)
+        ic.force_charge(inv, 3000)
+        writes = dict(inv.client.write_calls())
+        self.assertEqual(writes.get(ic.REG_WORK_MODE), ic.WORK_MODE_EMS_BATTCTRL)
+        self.assertTrue(ic._forced_active)
+
+    def test_a_due_full_charge_still_stops_at_100(self):
+        ic.set_full_charge_due(True)
+        inv = make_inverter(soc_pct=100.0)
+        ic.force_charge(inv, 3000)
+        self.assertEqual(dict(inv.client.write_calls()).get(ic.REG_WORK_MODE), ic.WORK_MODE_GENERAL)
         self.assertFalse(ic._forced_active)
 
     def test_disarmed_never_touches_the_client(self):
@@ -243,6 +260,141 @@ class ForceHoldTests(InverterControlTestCase):
         after = [a for a, _ in inv.client.write_calls()[n:]]
         self.assertLess(after.index(ic.REG_MAX_AC_INPUT), after.index(ic.REG_WORK_MODE))
         self.assertEqual(inv.client.regs[ic.REG_WORK_MODE], ic.WORK_MODE_GENERAL)
+
+
+def mode_writes(inv: ic.Inverter) -> list[int]:
+    return [v for a, v in inv.client.write_calls() if a == ic.REG_WORK_MODE]
+
+
+class SetWorkModeTests(InverterControlTestCase):
+    """50000 is flash-backed (Solinteg: <= 10 writes/day). set_work_mode is the only writer: it
+    must skip a same-value write and report every real one to the hook the budget counts."""
+
+    def setUp(self):
+        super().setUp()
+        self.recorded = []
+        ic.MODE_WRITE_HOOK = self.recorded.append
+
+    def tearDown(self):
+        ic.MODE_WRITE_HOOK = None
+        super().tearDown()
+
+    def test_same_mode_is_not_rewritten_or_counted(self):
+        inv = make_inverter()
+        inv.client.regs[ic.REG_WORK_MODE] = ic.WORK_MODE_EMS_BATTCTRL
+        self.assertFalse(ic.set_work_mode(inv, ic.WORK_MODE_EMS_BATTCTRL))
+        self.assertEqual(mode_writes(inv), [])
+        self.assertEqual(self.recorded, [])
+
+    def test_a_change_is_written_and_counted_once(self):
+        inv = make_inverter()
+        inv.client.regs[ic.REG_WORK_MODE] = ic.WORK_MODE_GENERAL
+        self.assertTrue(ic.set_work_mode(inv, ic.WORK_MODE_EMS_BATTCTRL))
+        self.assertEqual(mode_writes(inv), [ic.WORK_MODE_EMS_BATTCTRL])
+        self.assertEqual(self.recorded, [ic.WORK_MODE_EMS_BATTCTRL])
+
+    def test_a_failed_readback_still_writes(self):
+        inv = make_inverter()
+        with mock.patch.object(inv, "work_mode", side_effect=RuntimeError("read failed")):
+            self.assertTrue(ic.set_work_mode(inv, ic.WORK_MODE_GENERAL))
+        self.assertEqual(mode_writes(inv), [ic.WORK_MODE_GENERAL])
+
+    def test_a_failing_hook_never_blocks_the_write(self):
+        ic.MODE_WRITE_HOOK = lambda mode: (_ for _ in ()).throw(RuntimeError("db locked"))
+        inv = make_inverter()
+        self.assertTrue(ic.set_work_mode(inv, ic.WORK_MODE_GENERAL))
+        self.assertEqual(mode_writes(inv), [ic.WORK_MODE_GENERAL])
+
+    def test_disarmed_touches_nothing_and_counts_nothing(self):
+        inv = make_inverter()
+        with mock.patch.object(ic, "ARMED", False):
+            self.assertFalse(ic.set_work_mode(inv, ic.WORK_MODE_GENERAL))
+        self.assertEqual(inv.client.calls, [])
+        self.assertEqual(self.recorded, [])
+
+    def test_discharge_to_charge_no_longer_rewrites_the_mode(self):
+        # Different priority, so no fast path: caps and priority are rewritten (RAM), but before
+        # 2026-11-04 so was 50000 = 0x303 over 0x303, a flash write nobody could see.
+        inv = make_inverter(soc_pct=50.0)
+        set_already_in_ems_mode(inv, priority=1)
+        ic.force_charge(inv, 3000)
+        self.assertEqual(mode_writes(inv), [])
+        self.assertEqual(inv.client.regs[ic.REG_PRIORITY], 0)
+
+    def test_auto_to_auto_revert_writes_no_mode(self):
+        inv = make_inverter()
+        inv.client.regs[ic.REG_WORK_MODE] = ic.WORK_MODE_GENERAL
+        ic.return_to_auto(inv)
+        self.assertEqual(mode_writes(inv), [])
+
+
+class ForceEmulatedAutoTests(InverterControlTestCase):
+    """Auto done from EMS BattCtrl: signed setpoint, no mode write once in EMS, cautious at the
+    SoC edges. SIGN is neg_charge here: charge raw is negative, discharge raw positive."""
+
+    def raw_power(self, inv):
+        v = inv.client.regs[ic.REG_BATT_POWER_TARGET]
+        return v - 0x10000 if v & 0x8000 else v
+
+    def test_positive_is_a_discharge_with_battery_priority(self):
+        inv = make_inverter(soc_pct=50.0)
+        self.assertTrue(ic.force_emulated_auto(inv, 1200, 12.0))
+        self.assertEqual(self.raw_power(inv), 120)
+        self.assertEqual(inv.client.regs[ic.REG_PRIORITY], 1)
+        self.assertEqual(inv.client.regs[ic.REG_WORK_MODE], ic.WORK_MODE_EMS_BATTCTRL)
+        self.assertTrue(ic._forced_active)
+
+    def test_negative_is_a_charge_with_pv_priority(self):
+        inv = make_inverter(soc_pct=50.0)
+        ic.force_emulated_auto(inv, -800, 12.0)
+        self.assertEqual(self.raw_power(inv), -80)
+        self.assertEqual(inv.client.regs[ic.REG_PRIORITY], 0)
+
+    def test_from_a_hold_only_the_power_register_is_written(self):
+        inv = make_inverter(soc_pct=50.0)
+        set_already_in_ems_mode(inv, priority=1)
+        ic.force_emulated_auto(inv, 900, 12.0)
+        self.assertEqual(inv.client.write_calls(), [(ic.REG_BATT_POWER_TARGET, 90)])
+
+    def test_direction_change_rewrites_priority_but_never_the_mode(self):
+        inv = make_inverter(soc_pct=50.0)
+        set_already_in_ems_mode(inv, priority=1)
+        ic.force_emulated_auto(inv, -500, 12.0)
+        self.assertEqual(mode_writes(inv), [])
+        self.assertEqual(inv.client.regs[ic.REG_PRIORITY], 0)
+
+    def test_no_discharge_in_the_taper_band(self):
+        inv = make_inverter(soc_pct=10.0)
+        self.assertTrue(ic.force_emulated_auto(inv, 1500, 12.0))
+        self.assertEqual(self.raw_power(inv), 0)
+        self.assertEqual(inv.client.regs[ic.REG_WORK_MODE], ic.WORK_MODE_EMS_BATTCTRL)
+
+    def test_pv_charging_still_allowed_in_the_taper_band(self):
+        inv = make_inverter(soc_pct=10.0)
+        ic.force_emulated_auto(inv, -600, 12.0)
+        self.assertEqual(self.raw_power(inv), -60)
+
+    def test_under_the_floor_it_returns_to_auto(self):
+        inv = make_inverter(soc_pct=ic.SOC_FLOOR_PCT - 0.5)
+        self.assertFalse(ic.force_emulated_auto(inv, 0, 12.0))
+        self.assertEqual(inv.client.regs[ic.REG_WORK_MODE], ic.WORK_MODE_GENERAL)
+        self.assertFalse(ic._forced_active)
+
+    def test_no_charge_at_the_ceiling(self):
+        inv = make_inverter(soc_pct=ic.SOC_CEILING_PCT)
+        ic.force_emulated_auto(inv, -2000, 12.0)
+        self.assertEqual(self.raw_power(inv), 0)
+
+    def test_charges_past_98_when_a_full_charge_is_due(self):
+        ic.set_full_charge_due(True)
+        inv = make_inverter(soc_pct=ic.SOC_CEILING_PCT)
+        ic.force_emulated_auto(inv, -2000, 12.0)
+        self.assertEqual(self.raw_power(inv), -200)
+
+    def test_power_is_clamped_to_the_hardware_limit(self):
+        inv = make_inverter(soc_pct=50.0)
+        ic.force_emulated_auto(inv, 50_000, 12.0)
+        self.assertEqual(self.raw_power(inv), ic.clamp_power_w(50_000) // 10)
 
 
 if __name__ == "__main__":

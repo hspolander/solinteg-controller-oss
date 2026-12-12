@@ -48,3 +48,22 @@ python3 -m unittest discover -s scripts/tests -p "test_*.py"
 
 (on Windows, use the `py` launcher in place of `python3` — same as `npm run test:py`). Run a
 single module or add `-v` for verbose per-test output as usual.
+
+### The shell test
+
+`test-telemetry-ro.sh` is not part of the unittest discovery above — it covers bash, not Python.
+Run it directly:
+
+```
+bash scripts/tests/test-telemetry-ro.sh
+```
+
+It covers `scripts/services/telemetry-ro.sh`, which the sudoers rule lets run **as root without a
+password**. That matters more than its size suggests: a NOPASSWD sudoers rule restricts only
+*which program* runs, never its arguments, so the wrapper's argument validation (unit allowlist,
+the `since` format, the SQL validator) is a security boundary, not a convenience.
+
+It drives the real script with the privileged binaries stubbed on `PATH` and its hardcoded paths
+rewritten into a temp dir, so the decision logic runs without root. Re-run it after any change to
+the wrapper, and re-install the wrapper afterwards (deploy/README.md §10): the installed file is a
+copy, not a symlink.

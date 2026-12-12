@@ -11,7 +11,7 @@
 // scripts/tools/compare-metno-solar.mjs already settled the model-choice question separately.
 //
 // Ground truth: the station's own measured GHI (CSV: timestamp,solar_wm2, UTC ISO timestamps),
-// already validated against SMHI + CAMS (see CLAUDE.md) — disagreements here are forecast
+// ideally already validated against an independent source (SMHI, CAMS) — disagreements here are forecast
 // error, not station error.
 //
 // Thredds sampling: ALL FOUR daily synoptic runs (00/06/12/18Z), stitched by taking, for each
