@@ -4,12 +4,13 @@ import type { PriceData } from './prices';
 import { fetchSolarForecast, fetchDailyMeanTemp } from './forecast';
 import { fetchSolarForecastDirect, fetchDailyMeanTempDirect } from './metno-thredds';
 import { readFreshSolarForecast, saveSolarForecast } from './solar-forecast-cache';
+import { vetSolarForecast } from './solar-forecast-check';
 import { buildSolarProfiles, buildOptimizerSlots } from './pipeline';
 import { optimizeDispatch } from './optimizer';
 import type { DispatchSlot } from './optimizer';
 import { readLiveInverterData, socKwhOrDefault } from './inverter';
 import type { InverterLiveData } from './inverter';
-import { logPriceSnapshot, logOptimizerRun, readTrailingLoadProfile } from './telemetry';
+import { logPriceSnapshot, logOptimizerRun, readLoggedPriceDay, readTrailingLoadProfile } from './telemetry';
 import {
   LIVE_LOAD_PROFILE_DAYS,
   LOAD_FORECAST_MARGIN,
@@ -97,7 +98,7 @@ export async function producePlan(): Promise<PlanResult> {
   const [data, solarForecast, tempByDate, inverterData] = await Promise.all([
     // A prices outage must not take down the whole page: live status and earnings don't
     // need spot prices. The chart/optimizer sections degrade to a notice instead.
-    fetchPricesUncached().catch((err) => {
+    fetchPricesUncached(readLoggedPriceDay).catch((err) => {
       console.error('fetchPricesUncached failed, rendering without price chart/optimizer:', err);
       return null;
     }),
@@ -107,12 +108,16 @@ export async function producePlan(): Promise<PlanResult> {
     // (the default), a failure here tries MET Norway's own Thredds server directly
     // (lib/metno-thredds.ts) before giving up to seasonal-average climatology — that fallback
     // only mirrors metno_nordic specifically, so it's skipped for any other model choice.
+    // Each live tier passes vetSolarForecast before it counts: an implausible response (a value
+    // no array could produce, a zeroed coming noon, nothing usable) throws into the next tier,
+    // exactly like a failed fetch, and is never persisted as the last good forecast.
     fetchSolarForecast()
+      .then((f) => vetSolarForecast(f))
       .catch((err) => {
         console.error('fetchSolarForecast failed:', err);
         if (SOLAR_FORECAST_MODEL !== 'metno_nordic') throw err;
         console.error('trying direct MET Norway fallback');
-        return fetchSolarForecastDirect();
+        return fetchSolarForecastDirect().then((f) => vetSolarForecast(f));
       })
       .catch(async (err) => {
         // Last resort before climatology: a forecast WE persisted earlier

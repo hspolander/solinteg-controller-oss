@@ -45,6 +45,11 @@ vi.mock('../pipeline', () => ({
 vi.mock('../optimizer', () => ({
   optimizeDispatch: vi.fn(),
 }));
+// The plausibility gate has its own tests (solar-forecast-check.test.ts); here it is a seam, so
+// the toy forecast shapes below pass through and a test can make it reject.
+vi.mock('../solar-forecast-check', () => ({
+  vetSolarForecast: vi.fn((f: unknown) => f),
+}));
 vi.mock('../inverter', () => ({
   readLiveInverterData: vi.fn(),
   socKwhOrDefault: vi.fn(),
@@ -53,12 +58,14 @@ vi.mock('../telemetry', () => ({
   logPriceSnapshot: vi.fn(),
   logOptimizerRun: vi.fn(),
   readTrailingLoadProfile: vi.fn(),
+  readLoggedPriceDay: vi.fn(() => null),
 }));
 
 import { fetchPricesUncached, currentSlotIndexInPrices } from '../prices';
 import { fetchSolarForecast, fetchDailyMeanTemp } from '../forecast';
 import { fetchSolarForecastDirect, fetchDailyMeanTempDirect } from '../metno-thredds';
 import { readFreshSolarForecast, saveSolarForecast } from '../solar-forecast-cache';
+import { vetSolarForecast } from '../solar-forecast-check';
 import { buildSolarProfiles, buildOptimizerSlots } from '../pipeline';
 import { optimizeDispatch } from '../optimizer';
 import { readLiveInverterData, socKwhOrDefault } from '../inverter';
@@ -277,6 +284,21 @@ describe('producePlan — prices outage', () => {
 });
 
 describe('producePlan — solar forecast fallback chain (SOLAR_FORECAST_MODEL=metno_nordic)', () => {
+  it('treats an implausible Open-Meteo forecast like a failed fetch and tries MET Norway', async () => {
+    const errSpy = silenceConsoleError();
+    vi.mocked(vetSolarForecast).mockImplementationOnce(() => {
+      throw new Error('exactly 0 kWh across 11:00-13:00');
+    });
+    vi.mocked(fetchSolarForecastDirect).mockResolvedValue({ direct: [9] });
+
+    const result = await producePlan();
+
+    expect(result.solarForecast).toEqual({ direct: [9] });
+    expect(saveSolarForecast).toHaveBeenCalledWith({ direct: [9] }); // the rejected one is never cached
+    errSpy.mockRestore();
+  });
+
+
   it('falls back to a direct MET Norway fetch when Open-Meteo fails', async () => {
     const errSpy = silenceConsoleError();
     vi.mocked(fetchSolarForecast).mockRejectedValue(new Error('open-meteo 502'));

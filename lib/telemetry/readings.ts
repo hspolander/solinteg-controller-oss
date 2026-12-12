@@ -56,6 +56,33 @@ export function logPriceSnapshot(data: PriceData): void {
 }
 
 /**
+ * One Stockholm date's price slots as an earlier fetch logged them, or null. Fallback for
+ * fetchPricesUncached when the feed is down. A date's slots can sit in two rows:
+ * its own (logged that day) and the previous day's (logged after the ~13:00 release, as
+ * "tomorrow"). Each row is taken whole and never merged, because the fall-back DST day has two
+ * slots per naive 02:xx startTime and a merge by key would collapse them. The caller checks the
+ * slot count.
+ */
+export function readLoggedPriceDay(dateStr: string): PriceSlot[] | null {
+  return readOrFallback<PriceSlot[] | null>(null, (handle) => {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const prevStr = new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+    const rows = handle
+      .prepare('SELECT date, prices_json FROM price_snapshots WHERE date IN (?, ?)')
+      .all(dateStr, prevStr) as { date: string; prices_json: string }[];
+    // Own row first: it was logged later, so it is the newest copy of that day.
+    rows.sort((a, b) => (a.date === dateStr ? -1 : 0) - (b.date === dateStr ? -1 : 0));
+    for (const row of rows) {
+      const slots = (JSON.parse(row.prices_json) as PriceSlot[]).filter((s) =>
+        s.startTime.startsWith(dateStr),
+      );
+      if (slots.length > 0) return slots;
+    }
+    return null;
+  });
+}
+
+/**
  * Poller readings, oldest first, optionally restricted to a UTC timestamp range
  * (sinceIso inclusive, beforeIso exclusive — both compared as ISO strings, which sort
  * chronologically for the poller's UTC timestamps). Returns [] if telemetry is off or the

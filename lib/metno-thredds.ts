@@ -236,7 +236,9 @@ export async function fetchSolarForecastDirect(): Promise<Record<string, number[
     const month = parseInt(date.slice(5, 7), 10);
     const cal = solarCalibrationByMonth[month - 1];
     const kwhPerSlot = Math.round(((ghiToKwh(avgWm2) * cal) / 4) * 100) / 100;
-    if (!result[date]) result[date] = new Array(96).fill(0);
+    // NaN, not 0, for hours this run does not cover: a 0 read as a confident "dark" forecast.
+    // vetSolarForecast zeroes the past ones and slotSolarKwh falls back per slot for the rest.
+    if (!result[date]) result[date] = new Array(96).fill(NaN);
     for (let minute = 0; minute < 60; minute += 15) {
       result[date][slotIndex(hour, minute)] = kwhPerSlot;
     }

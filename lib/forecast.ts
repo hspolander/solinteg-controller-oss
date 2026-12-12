@@ -57,7 +57,7 @@ export async function fetchSolarForecast(): Promise<Record<string, number[]>> {
       const hour = labelHour - 1;
       const month = parseInt(date.slice(5, 7), 10);
       const cal = solarCalibrationByMonth[month - 1];
-      const kwhPerSlot = Math.round((ghiToKwh(ghiValues[i]) * cal / 4) * 100) / 100;
+      const kwhPerSlot = ghiToSlotKwh(ghiValues[i], cal);
       if (!result[date]) result[date] = new Array(96).fill(0);
       for (let minute = 0; minute < 60; minute += 15) {
         result[date][slotIndex(hour, minute)] = kwhPerSlot;
@@ -81,9 +81,18 @@ export async function fetchSolarForecast(): Promise<Record<string, number[]>> {
     const month = parseInt(date.slice(5, 7), 10);
     const cal = solarCalibrationByMonth[month - 1];
     if (!result[date]) result[date] = new Array(96).fill(0);
-    result[date][idx] = Math.round((ghiToKwh(ghiValues[i]) * cal / 4) * 100) / 100;
+    result[date][idx] = ghiToSlotKwh(ghiValues[i], cal);
   }
   return result;
+}
+
+// A null (or non-numeric) GHI value is MISSING, not dark: ghiToKwh(null) silently computed 0,
+// which reached the plan as a confident 0 kWh 'forecast'. NaN lets vetSolarForecast (plan.ts)
+// judge the response and slotSolarKwh fall back per slot to the seasonal average.
+function ghiToSlotKwh(ghi: unknown, cal: number): number {
+  return typeof ghi === 'number' && Number.isFinite(ghi)
+    ? Math.round((ghiToKwh(ghi) * cal / 4) * 100) / 100
+    : NaN;
 }
 
 // Returns date → forecast daily mean outdoor temperature (°C), for today and tomorrow.

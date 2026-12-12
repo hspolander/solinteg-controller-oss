@@ -72,6 +72,16 @@ export const SPOT_MIN_ORE = -600;
 export const SPOT_MAX_ORE = 5000;
 const SLOT_MS = 15 * 60_000;
 
+/** 15-min slots in a Stockholm calendar date: 96, or 92/100 on the DST days. */
+export function slotsInStockholmDay(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const start = stockholmMidnightUtc(y, m - 1, d).getTime();
+  // Normalise d+1 first: stockholmMidnightUtc does not roll 32 over into the next month.
+  const next = new Date(Date.UTC(y, m - 1, d + 1));
+  const end = stockholmMidnightUtc(next.getUTCFullYear(), next.getUTCMonth(), next.getUTCDate()).getTime();
+  return Math.round((end - start) / SLOT_MS);
+}
+
 /**
  * Why a published day must not reach the planner, or null if it is fine (2026-11-11 review).
  * A rejected day is treated exactly like "not published": today -> no plan, dispatch idles;
@@ -82,10 +92,7 @@ const SLOT_MS = 15 * 60_000;
 export function validateDay(raw: ElprisSlot[], dateStr: string): string | null {
   const [y, m, d] = dateStr.split('-').map(Number);
   const start = stockholmMidnightUtc(y, m - 1, d).getTime();
-  // Normalise d+1 first: stockholmMidnightUtc does not roll 32 over into the next month.
-  const next = new Date(Date.UTC(y, m - 1, d + 1));
-  const end = stockholmMidnightUtc(next.getUTCFullYear(), next.getUTCMonth(), next.getUTCDate()).getTime();
-  const expected = Math.round((end - start) / SLOT_MS);
+  const expected = slotsInStockholmDay(dateStr);
   if (raw.length !== expected) return `${raw.length} slots, expected ${expected}`;
   for (let i = 0; i < raw.length; i++) {
     const s = raw[i];
@@ -230,19 +237,41 @@ export function computeMaxAge(
  * Cost of not caching: two ~100 ms fetches per plan against a free, unmetered feed, at whatever
  * cadence you render.
  */
-export async function fetchPricesUncached(): Promise<PriceData> {
-
+export async function fetchPricesUncached(
+  loggedDay?: (dateStr: string) => PriceSlot[] | null,
+): Promise<PriceData> {
   const now = new Date();
   const parts = stockholmParts(now);
 
   const [y, m, d] = parts.dateStr.split('-').map(Number);
   const tomorrowStr = new Date(Date.UTC(y, m - 1, d + 1)).toISOString().slice(0, 10);
 
-  const todaySlots = await fetchDay(parts.dateStr);
+  // A day this box already fetched, validated and logged (price_snapshots) is as good as a fresh
+  // fetch: day-ahead prices never change once published. Used when the feed fails, so a feed
+  // outage no longer idles the battery for its whole length. Only a day with exactly its own
+  // slot count is accepted.
+  const fromLog = (dateStr: string): PriceSlot[] | null => {
+    const slots = loggedDay?.(dateStr) ?? null;
+    if (!slots || slots.length !== slotsInStockholmDay(dateStr)) return null;
+    console.warn(`prices: feed unavailable for ${dateStr}, using the logged snapshot`);
+    return slots;
+  };
+  const fetchOrNull = (dateStr: string) =>
+    fetchDay(dateStr).catch((err: unknown) => {
+      console.warn(`prices: fetch for ${dateStr} failed:`, err);
+      return undefined; // undefined = transport failure; null = "not published / rejected"
+    });
+
+  const todayFetched = await fetchOrNull(parts.dateStr);
+  const todaySlots = todayFetched ?? fromLog(parts.dateStr);
   if (!todaySlots) throw new Error(`No spot prices for ${parts.dateStr} (${PRICE_ZONE})`);
 
   // Tomorrow returns null until Nord Pool releases it (~13:00 CET); hasTomorrow reflects that.
-  const tomorrowSlots = await fetchDay(tomorrowStr);
+  // A transport failure (timeout, DNS, a non-JSON body) used to throw out of this whole function
+  // and discard today's good prices with it. Now it reads as "not published", unless tomorrow is
+  // already in the log from an earlier fetch today.
+  const tomorrowFetched = await fetchOrNull(tomorrowStr);
+  const tomorrowSlots = tomorrowFetched === undefined ? fromLog(tomorrowStr) : tomorrowFetched;
   const hasTomorrow = tomorrowSlots !== null;
 
   const prices = tomorrowSlots ? [...todaySlots, ...tomorrowSlots] : todaySlots;

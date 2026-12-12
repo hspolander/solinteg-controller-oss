@@ -29,7 +29,11 @@ export function slotSolarKwh(
   const idx = slotIndex(hour, minute);
 
   const forecastKwh = forecast?.[date]?.[idx];
-  if (forecastKwh !== undefined) return { kwh: forecastKwh, source: 'forecast' };
+  // A missing value (NaN/null from a partial response) falls back like an absent date, and is
+  // tagged 'typical' so the plan says so.
+  if (typeof forecastKwh === 'number' && Number.isFinite(forecastKwh)) {
+    return { kwh: forecastKwh, source: 'forecast' };
+  }
 
   const utcHour = (hour - stockholmUtcOffset(month) + 24) % 24;
   return { kwh: (profiles[month]?.[utcHour] ?? 0) / 4, source: 'typical' };

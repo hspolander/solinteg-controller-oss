@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
   stockholmParts,
   stockholmToUtc,
@@ -6,6 +6,7 @@ import {
   currentSlotIndexInPrices,
   toSlot,
   fetchDay,
+  fetchPricesUncached,
   validateDay,
   stockholmMidnightUtc,
   SPOT_MIN_ORE,
@@ -370,5 +371,75 @@ describe('validateDay', () => {
     const dup = fullDay('2026-08-09');
     dup[50] = { ...dup[49] };
     expect(validateDay(dup, '2026-08-09')).toMatch(/slot 50/);
+  });
+});
+
+// ─── fetchPricesUncached — feed failures ─────────────
+// One failed fetch of TOMORROW used to throw out of the whole read and discard today's good
+// prices with it, so no plan at all; and today had no fallback to the day this box already
+// fetched, validated and logged.
+describe('fetchPricesUncached feed failures', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-08-19T15:00:00Z')); // 17:00 Stockholm, after the release
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+  const logged = (date: string) => fullDay(date).map(toSlot);
+
+  it('treats a transport failure on tomorrow as "not published" and keeps today', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('08-19')) return json(fullDay('2026-08-19'));
+      throw new TypeError('fetch failed');
+    }));
+    const data = await fetchPricesUncached();
+    expect(data.hasTomorrow).toBe(false);
+    expect(data.prices).toHaveLength(96);
+  });
+
+  it('treats a non-JSON body on tomorrow the same way', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+      url.includes('08-19') ? json(fullDay('2026-08-19')) : new Response('<html>502</html>', { status: 200 })));
+    await expect(fetchPricesUncached()).resolves.toMatchObject({ hasTomorrow: false });
+  });
+
+  it('takes tomorrow from the log when its fetch fails after an earlier fetch logged it', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('08-19')) return json(fullDay('2026-08-19'));
+      throw new TypeError('fetch failed');
+    }));
+    const data = await fetchPricesUncached((d) => (d === '2026-08-20' ? logged(d) : null));
+    expect(data.hasTomorrow).toBe(true);
+    expect(data.prices).toHaveLength(192);
+  });
+
+  it('does NOT invent tomorrow from the log when the feed says it is not published', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) =>
+      url.includes('08-19') ? json(fullDay('2026-08-19')) : new Response('', { status: 404 })));
+    const data = await fetchPricesUncached(logged);
+    expect(data.hasTomorrow).toBe(false);
+  });
+
+  it('falls back to the logged day when today cannot be fetched', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('getaddrinfo EAI_AGAIN'); }));
+    const data = await fetchPricesUncached(logged);
+    expect(data.prices).toHaveLength(192); // today and tomorrow both from the log
+    expect(data.prices[0].startTime).toBe(logged('2026-08-19')[0].startTime);
+  });
+
+  it('refuses a logged day with the wrong slot count, and throws as before', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 500 })));
+    await expect(fetchPricesUncached((d) => logged(d).slice(0, 95))).rejects.toThrow('No spot prices');
+  });
+
+  it('accepts a logged fall-back DST day at its own 100 slots', async () => {
+    vi.setSystemTime(new Date('2026-10-25T10:00:00Z'));
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed'); }));
+    const data = await fetchPricesUncached((d) => (d === '2026-10-25' ? logged(d) : null));
+    expect(data.prices).toHaveLength(100);
   });
 });
