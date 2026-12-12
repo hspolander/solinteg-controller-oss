@@ -91,16 +91,21 @@ different market or vendor):
 
 ### Key invariants
 
-- **Sell price** = the `price` field only — spot + `EXPORT_BONUS_ORE` (nätnytta), folded in at
-  fetch time (see DOMAIN.md). Never add tax, surcharge, or grid fees on top of it.
-- **Buy price** = `priceIncludingTaxAndSurcharge` + `SKATT_OVERFÖRING`.
+- **Sell price** = the `price` field only — spot + `EXPORT_BONUS_ORE` (nätnytta) + the supplier's
+  dated export bonus (`SUPPLIER_EXPORT_BONUS_ORE_FROM`), folded in at fetch time (see DOMAIN.md).
+  Never add tax, surcharge, or grid fees on top of it.
+- **Buy price** = `priceIncludingTaxAndSurcharge` + `skattOverforingOre(startTime)`: skatt &
+  överföring dated by the slot (`SKATT_OVERFORING_ORE_FROM`; 71 öre through 2026, 72.45 from
+  2027-01-01). Dated because it is added at read time: one constant would reprice all history
+  when it changes. The chart gets `skattOverforingEnvOverride()` (null unless the env var is set).
 - elprisetjustnu timestamps are Stockholm local with an offset; `prices.ts` strips it to naive
   **Stockholm local time**. Open Meteo is also Stockholm (`timezone=Europe/Stockholm`). Your own
   historical GHI data source's timezone may differ — check before wiring it into
   `lib/irradiance-data.ts`.
 - **Prices** come from elprisetjustnu.se (raw Nord Pool spot); the tax-inclusive buy price is
-  reconstructed as `(spot + SUPPLIER_SURCHARGE_ORE) × (1 + VAT_RATE)`, and the sell price as
-  `spot + EXPORT_BONUS_ORE` (see `lib/constants.ts` — all overridable via env, see README.md).
+  reconstructed as `(spot + supplierSurchargeOre(slot)) × (1 + VAT_RATE)`, and the sell price as
+  `spot + exportBonusOre(slot)` — both dated tables in `lib/constants.ts`, each replaced by a
+  flat value when its env var is set (see README.md).
 - Prices are 15-min slots, nominally 96/day — but the two DST-transition days really arrive
   from the feed with **92 (spring) / 100 (fall) slots**, with the 02:xx hour absent or repeated.
   Positions in the loaded `prices` array must therefore be computed as *elapsed time* since the
@@ -176,6 +181,20 @@ different market or vendor):
   with no entry carries the latest rate forward (add the confirmed rate when published to stay
   exact). Kill switch
   `SOLINTEG_REFUND_CREDIT=0` (use it outside Sweden, or if you don't file the refund claim).
+- **Högkostnadsskydd credit** (`lib/consumer-subsidy.ts`, `CONSUMER_SUBSIDY_*`): OPT-IN, off unless
+  `SOLINTEG_CONSUMER_SUBSIDY_MONTH` names a month. That month's buy prices are lowered by the
+  projected per-kWh payback (unknown days assumed below the threshold, capped at
+  `CONSUMER_SUBSIDY_MAX_ORE`). Planning-only like the surcharges above: the deferral guard and the
+  refund comparison see the credited buy prices, but logged inputs and the oracle stay true.
+- **Working-mode write budget** (`dispatch_loop.py`, `SOLINTEG_AUTO_EMULATION`, default
+  `shadow`): register 50000 is flash-backed and Solinteg recommends ≤ 10 writes/day. With
+  emulation on (`1`), a short auto gap between EMS slots is run from EMS with a load-following
+  setpoint instead of switching to General and back (`emulate` in control_actions). Every real
+  50000 write is recorded in `mode_writes`; the healthcheck's `check_mode_write_budget` counts
+  mode changes from readings independently.
+- **Plan age guard**: the dispatch loop refuses a plan older than `DISPATCH_MAX_PLAN_AGE_S` (45
+  min) or stamped in the future (bad clock), idles in auto and asks for a replan; the healthcheck
+  pushes `stale_plan` after an hour.
 - **Battery wear cost**: every kWh of battery throughput (charge or discharge) carries a small
   cost (`BATTERY_WEAR_COST_ORE_PER_KWH` in `lib/constants.ts`) so the DP won't cycle the battery
   for a gain smaller than its degradation cost. Deliberately gentle — sized off the *fractional*
@@ -291,15 +310,20 @@ no-op (shadow mode: the dispatch loop computes and logs real decisions but never
 inverter). Set it only after you've independently verified your own inverter's sign convention
 and setpoint persistence — see `scripts/tools/probe_50207_sign.py` / `scripts/tools/probe_setpoint_persistence.py`
 and MODBUS.md. **Always re-verify the current armed state before assuming either way** — check
-via `journalctl -u solinteg-dispatch -n 5` (look for `ARMED=True/False` in the startup line) or
-`sudo grep ARMED /opt/solinteg/solinteg.env` (must be `sudo` — a plain read fails
-permission-denied, which looks identical to "unset" if you swallow stderr).
+with `sudo solinteg-telemetry-ro armed` (passwordless once the read-only wrapper is installed,
+deploy/README.md §10; `deploy/to-nuc.sh` runs it after every deploy), or
+`journalctl -u solinteg-dispatch -n 5` (look for `ARMED=True/False` in the startup line).
+Never `grep` the env file without `sudo` — a plain read fails permission-denied, which looks
+identical to "unset" if you swallow stderr.
 
 The loop refuses to grid-fund a solar-planned charge: before forcing a charge it compares the
 plan's assumed funding against live solar surplus and falls back to auto when forcing would buy
 more from the grid than planned (`DISPATCH_SOLAR_SHORTFALL_KWH`) — logged as
-`skipped_solar_shortfall`. A persistent `decide()` failure reverts to auto only once per failure
-streak, not every tick forever, so it can't repeatedly stomp a manually-set work mode.
+`skipped_solar_shortfall`. A persistent `decide()` failure keeps retrying the revert to auto
+until one succeeds, then stops, so it can't repeatedly stomp a manually-set work mode; it alerts
+once per streak. While DISARMED, the loop reads register 50000 once per start and forces General
+only if the inverter was left in EMS BattCtrl by a previous ARMED run whose shutdown revert
+failed (a hand-set mode on a never-armed install is left alone).
 
 See MODBUS.md / DESIGN-reserve.md for the underlying register-level detail behind the control
 loop described above.

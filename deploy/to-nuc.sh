@@ -37,12 +37,18 @@ TMP_TAR="$(mktemp -t solinteg-deploy-XXXXXX).tar.gz"
 trap 'rm -f "$TMP_TAR"' EXIT
 
 echo "==> Packing working tree..."
+# The last group of excludes is gitignored personal data and session secrets (meter/inverter
+# history, portal cookies, local agent config): nothing on the NUC reads them, and they would
+# otherwise land in /opt/solinteg/app, readable by the web process.
 tar czf "$TMP_TAR" \
   --exclude='node_modules' --exclude='.next' --exclude='.venv' --exclude='.git' \
   --exclude='.env.local' --exclude='.env' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' \
   --exclude='live.json' --exclude='coverage' --exclude='dashboard-update' \
   --exclude='dashboard-card-redesign' --exclude='dispatch-card-update' --exclude='files' \
   --exclude='*.tsbuildinfo' --exclude='next-env.d.ts' \
+  --exclude='.env*' --exclude='__pycache__' \
+  --exclude='./solar-data/ellevio' --exclude='ellevio-cookie.txt' \
+  --exclude='./.claude' --exclude='skills-lock.json' --exclude='*.pdf' \
   .
 
 echo "==> Copying to ${NUC_HOST}:/tmp..."
@@ -115,4 +121,10 @@ REMOTE_EOF
 
 echo "==> Verifying from here..."
 curl -s -o /dev/null -w "curl from this machine: %{http_code}\n" "http://${NUC_HOST}:3000/"
+
+# Re-read the armed state live after every deploy instead of trusting what was true before. Uses
+# the passwordless read-only wrapper (deploy/README.md §10); skipped quietly if it isn't installed.
+echo "==> Post-deploy armed-state check..."
+ssh "${NUC_USER}@${NUC_HOST}" "sudo -n solinteg-telemetry-ro armed" 2>/dev/null \
+  || echo "(solinteg-telemetry-ro not installed; check SOLINTEG_CONTROL_ARMED by hand)"
 echo "==> Done."

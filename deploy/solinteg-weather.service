@@ -1,7 +1,7 @@
 [Unit]
 Description=Ecowitt weather-station poller (solar irradiance etc. -> telemetry.db)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple

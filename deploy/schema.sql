@@ -2,7 +2,9 @@
 --
 -- This is the single source of truth for the shape of the shared telemetry database. Multiple
 -- processes write it concurrently (WAL mode), each creating its own table(s) at startup with
--- CREATE TABLE IF NOT EXISTS. Keep those inline definitions in sync with THIS file:
+-- CREATE TABLE IF NOT EXISTS (the three web-app tables all in lib/telemetry/core.ts). Keep those
+-- inline definitions in sync with THIS file — lib/__tests__/schema-cross-writer.test.ts enforces
+-- it (column names, both directions, ALTER migrations included), so drift fails `npm test`:
 --
 --   readings         → scripts/services/modbus_poller.py   (inverter, every 30 s)
 --   weather          → scripts/services/weather_poller.py  (Ecowitt cloud API, every 60 s)
@@ -144,6 +146,24 @@ CREATE TABLE IF NOT EXISTS control_actions (
                                     -- numbers in dispatch_loop.py.
 );
 CREATE INDEX IF NOT EXISTS idx_control_ts ON control_actions(timestamp);
+-- control_actions additions 2026-11-04 (mode-write budget, dispatch_loop.py AUTO_EMULATION):
+-- planned_action 'emulate' = auto done from EMS BattCtrl, power_w SIGNED (+discharge/−charge).
+-- detail_json keys auto_gap_min, ems_ahead_today, mode_writes_today, emulation
+-- ('auto' | 'emulate' | 'shadow:auto' | 'shadow:emulate'), over_budget.
+
+-- One row per REAL write of register 50000 (working mode), which is flash-backed: Solinteg
+-- recommends <= 10 writes/day (MODBUS.md). Written by dispatch_loop.py through
+-- inverter_control.MODE_WRITE_HOOK; the daily budget counts rows since Stockholm midnight.
+-- watchdog.py and the manual CLI do not record here; healthcheck.check_mode_write_budget counts
+-- mode changes from readings independently.
+CREATE TABLE IF NOT EXISTS mode_writes (
+    id        INTEGER PRIMARY KEY,
+    timestamp TEXT NOT NULL,   -- UTC ISO
+    mode      INTEGER NOT NULL, -- 257 = 0x101 General, 771 = 0x303 EMS BattCtrl
+    source    TEXT              -- 'apply:<action>' | 'revert:decide_failed' | 'revert:shutdown' | 'startup'
+);
+CREATE INDEX IF NOT EXISTS idx_mode_writes_ts ON mode_writes(timestamp);
+
 
 -- Hindsight-oracle scoring, one row per completed Stockholm day D — computed by lib/oracle.ts,
 -- written via /api/oracle, triggered by solinteg-oracle.timer.
@@ -182,7 +202,7 @@ CREATE TABLE IF NOT EXISTS oracle_daily (
     params_json               TEXT NOT NULL,     -- battery/price constants used — config drift makes
                                                  -- old rows incomparable unless recomputed (force=1)
     oracle_dispatch_json      TEXT,              -- DispatchSlot[] for day D (future dashboard overlay)
-    diagnostics_json          TEXT               -- coverage detail + day-D energy-balance residual
+    diagnostics_json          TEXT,              -- coverage detail + day-D energy-balance residual
                                                  -- (pv + import − load − export − ΔSoC): systematically
                                                  -- nonzero ⇒ model physics drift from the real meter,
                                                  -- the one case where negative regrets mean something.
@@ -192,4 +212,8 @@ CREATE TABLE IF NOT EXISTS oracle_daily (
                                                  -- shadowVersion is the backfill sentinel: rows whose
                                                  -- version doesn't match SHADOW_SCORE_VERSION are
                                                  -- re-scored once by the next sweep
+    selfuse_total_ore         REAL,              -- inverter self-use mode all day, no controller: cash −
+                                                 -- wear + contV(end SoC) — compare to achieved_total_ore.
+                                                 -- Additive ALTER in lib/telemetry/core.ts for older DBs
+    selfuse_end_soc_kwh       REAL
 );

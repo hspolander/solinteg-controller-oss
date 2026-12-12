@@ -1,7 +1,7 @@
 [Unit]
 Description=Solinteg battery dispatch loop (applies optimizer plan to the inverter)
-After=network-online.target solinteg-poller.service
-Wants=network-online.target
+After=network-online.target time-sync.target solinteg-poller.service
+Wants=network-online.target time-sync.target
 
 [Service]
 Type=simple

@@ -3,27 +3,51 @@
 ## Electricity pricing
 
 Spot prices come from **elprisetjustnu.se** (raw Nord Pool day-ahead, zone **SE3**, 15-min slots,
-excl VAT). It publishes tomorrow's prices reliably ~13:00 CET — it replaced the Mölndal Energi feed,
+excl VAT). It publishes tomorrow's prices reliably ~13:00 CET — it replaced the supplier's own price feed,
 which lagged by hours. `lib/prices.ts` derives two fields per slot:
 
 | Field | Meaning |
 |---|---|
-| `price` | **Sell price** (öre/kWh) — raw spot **+ export compensation** (`EXPORT_BONUS_ORE`, 5.10 öre) |
-| `priceIncludingTaxAndSurcharge` | `(spot + 11.5 öre) × 1.25` — supplier surcharge (påslag + elcertifikat), then moms 25% |
+| `price` | **Sell price** (öre/kWh) — raw spot **+ nätnytta** (`EXPORT_BONUS_ORE`, 5.10) **+ the supplier's production bonus in force that day** (`exportBonusOre`) |
+| `priceIncludingTaxAndSurcharge` | `(spot + add-on) × 1.25` — supplier add-on per kWh (`supplierSurchargeOre`), then moms 25% |
 
-The 11.5 öre surcharge and 25% moms were measured against the Mölndal feed (exact fit, 0.00 öre
-residual over 96 slots) — see `SUPPLIER_SURCHARGE_ORE` / `VAT_RATE` in `lib/constants.ts`.
-Re-measure if the electricity contract changes.
+The supplier terms change by date and are keyed on each SLOT's own date (tables in
+`lib/constants.ts`). The defaults are the reference deployment's contracts:
+
+| Slots from | Buy add-on (before VAT) | Supplier export bonus |
+|---|---|---|
+| (start) | 6.02 | 0 |
+| 2026-11-01 | 7.02 | 0 |
+| 2026-11-23 | 3.75 | +10.00 |
+| 2027-11-23 | 10.75 | 0 |
+
+"Rörliga kostnader" are typically reset monthly, so check the add-on against your invoices. Fees
+per month or year never affect dispatch. Setting `SUPPLIER_SURCHARGE_ORE` or `EXPORT_BONUS_ORE`
+replaces the corresponding table with one flat value, which is what a different contract needs.
+A **monthly-average** price contract would break the planner's buy-side arbitrage entirely; the
+model assumes a quarter-hour (or hourly) spot price.
 
 ### When buying (consuming from grid)
-Full consumer price = `priceIncludingTaxAndSurcharge` + skatt & överföringsavgift (71 öre/kWh flat).
+Full consumer price = `priceIncludingTaxAndSurcharge` + skatt & överföringsavgift incl. VAT, dated
+by the slot (`SKATT_OVERFORING_ORE_FROM`):
+
+| Slots from | Energiskatt × 1.25 | Överföring (reference DSO) | Total öre/kWh |
+|---|---|---|---|
+| (start) | 36.0 → 45.00 | 26.00 | 71.00 |
+| 2027-01-01 | 36.2 → 45.25 (SFS 2026:1859) | 27.20 | 72.45 |
+
+Both usually change on 1 January: add a row before then (energy tax from the budget, your grid
+company's price list). `SKATT_OVERFORING_ORE` set in the env replaces the table with a flat value.
+The rate is dated rather than one constant because it is added at read time: a single constant
+would reprice all history when it changes.
 
 ### When selling (export to grid)
-You receive the raw spot **plus a flat grid-export compensation** (nätnytta), `EXPORT_BONUS_ORE`
-= 5.10 öre/kWh, per exported kWh regardless of source (solar or battery). This is folded into
-`price` at fetch time, so the optimizer, economics, and chart all value an exported kWh at
-`spot + 5.10`. Moms, the supplier surcharge, skatt, and överföring are **never** part of the
-sell price. Adjust `EXPORT_BONUS_ORE` in `lib/constants.ts` if the compensation changes.
+You receive the raw spot **plus a flat grid-export compensation** (nätnytta, `EXPORT_BONUS_ORE`
+= 5.10 öre/kWh), **plus the supplier's own production bonus** while one applies
+(`SUPPLIER_EXPORT_BONUS_ORE_FROM`), per exported kWh regardless of source (solar or battery). It
+is folded into `price` at fetch time, so the optimizer, economics, and chart all value an exported
+kWh at that figure. Moms, the supplier surcharge, skatt, and överföring are **never** part of the
+sell price.
 
 ### Chart display
 The chart shows both real prices at once — a **Köp** line (full consumer buy price) and a **Sälj**

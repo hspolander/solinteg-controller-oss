@@ -185,7 +185,11 @@ Usage (no password prompt):
 sudo solinteg-telemetry-ro sql "SELECT outcome, COUNT(*) FROM control_actions GROUP BY outcome;"
 sudo solinteg-telemetry-ro logs solinteg-dispatch "-24 hours"
 sudo solinteg-telemetry-ro heartbeat
+sudo solinteg-telemetry-ro armed      # prints the SOLINTEG_CONTROL_ARMED= line (or <unset>)
 ```
+
+`armed` is the one subcommand that stays root: it greps only the `SOLINTEG_CONTROL_ARMED=` line
+out of the mode-600 env file, so the rest of the file (tokens, passwords) never leaves it.
 
 If `scripts/services/telemetry-ro.sh` changes, re-copy it to `/usr/local/bin/solinteg-telemetry-ro` and
 re-apply the chown/chmod above — the sudoers rule points at that installed path, not the repo.
@@ -229,10 +233,31 @@ cut*, which after an outage is "off"). Save and exit. Without this, everything b
 once the NUC is manually switched back on. While in there, if your board has a CMOS/RTC
 coin-cell battery and it's more than a few years old, consider replacing it (any electronics
 shop, a few minutes, no tools beyond a screwdriver for the base panel) — a dead one loses the
-real-time clock on every real power loss (harmless here since NTP recovers it once the network
-is back, but check your BIOS's firmware update page for a newer release while it's open
-regardless). After all that, do a real test: pull the power cable for 10 seconds while nobody's
-home-ish, plug back in, and confirm the "Solinteg: NUC booted" ntfy alert (below) arrives.
+real-time clock on every real power loss. NTP corrects it once the network is back, but the
+services that write telemetry would otherwise start first and stamp rows with the wrong time,
+which pollutes the trailing load profile and the oracle rows (see "Wait for clock sync" below).
+Check your BIOS's firmware update page for a newer release while it's open regardless. After
+all that, do a real test: pull the power cable for 10 seconds while nobody's home-ish, plug back
+in, and confirm the "Solinteg: NUC booted" ntfy alert (below) arrives.
+
+### Wait for clock sync before writing telemetry
+
+The units that write telemetry or act on the clock (poller, weather, dispatch, web) are ordered
+`After=time-sync.target`; oracle and telemetry follow through `After=solinteg-web.service`. That
+target only waits for anything if `systemd-time-wait-sync` is enabled. Give it a start timeout
+too: by default it waits forever, so a power cut during an internet outage would keep dispatch
+from ever starting. With the timeout it gives up, `time-sync.target` is still reached, and the
+services start late instead of never.
+
+```bash
+sudo mkdir -p /etc/systemd/system/systemd-time-wait-sync.service.d
+printf '[Service]\nTimeoutStartSec=10min\n' | sudo tee /etc/systemd/system/systemd-time-wait-sync.service.d/timeout.conf
+sudo systemctl daemon-reload
+sudo systemctl enable systemd-time-wait-sync.service
+```
+
+This needs `systemd-timesyncd` (Ubuntu's default) as the NTP client. After changing unit files,
+re-copy them to /etc/systemd/system (the healthcheck's unit-file drift check alerts until you do).
 
 **12a. Boot notification** - proves the above worked, every time, not just once:
 ```bash
