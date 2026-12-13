@@ -63,9 +63,12 @@ export const VAT_RATE = numEnv('VAT_RATE', 0.25);
  * spot, read line by line from the owner's contracts (all quarter-hour priced):
  *  - Supplier A, first contract to 2026-10-31: rörlig kostnad 6.02 + påslag 6.00 − rabatt 6.00 =
  *    **6.02** (this default).
- *  - Supplier A, renewed contract 2026-11-01..11-22: 6.02 + 6.00 − 5.00 = 7.02.
- *  - Supplier B (quarter-hour spot contract) from 2026-11-23: rörliga kostnader 3.75 (reset
- *    monthly) + påslag 7.00 at 100% rabatt for 12 months = 3.75, then 10.75.
+ *  - Supplier A, renewed contract 2026-11-01..11-22: rörlig kostnad 6.59 (invoiced; the contract
+ *    quoted 6.02) + 6.00 − 5.00 = 7.59.
+ *  - Supplier B (quarter-hour spot contract) from 2026-11-23: rörliga kostnader 4.45 (first
+ *    invoice; the offer quoted an older month's 3.75; reset monthly) + påslag 7.00 at 100% rabatt
+ *    for 12 months = 4.45, then 11.45. Update the rörliga figure only when an invoice moves it by
+ *    ≥ 1 öre: it shifts every buy price equally, so it changes costs, not dispatch.
  * The dated steps are in SUPPLIER_SURCHARGE_ORE_FROM below.
  * Lesson from the reference deployment: read the full contract line by line (rörlig kostnad +
  * påslag − rabatt), never one quoted number — a fitted 11.5 and a misread 1.0 were both live once.
@@ -80,9 +83,9 @@ export const SUPPLIER_SURCHARGE_ORE = numEnv('SUPPLIER_SURCHARGE_ORE', 6.02);
  * every date. "Rörliga kostnader" move monthly at both suppliers: check them on the invoices.
  */
 export const SUPPLIER_SURCHARGE_ORE_FROM: ReadonlyArray<readonly [string, number]> = [
-  ['2026-11-01', 7.02], // supplier A renewed: rabatt påslag −5.00 (was −6.00)
-  ['2026-11-23', 3.75], // supplier B: rörliga kostnader only, påslag 100% rabatt for 12 months
-  ['2027-11-23', 10.75], // supplier B after the rabatt: 3.75 + 7.00 påslag
+  ['2026-11-01', 7.59], // supplier A renewed: rörlig 6.59 (invoiced) + påslag 6.00 − rabatt 5.00
+  ['2026-11-23', 4.45], // supplier B: rörliga kostnader 4.45 (invoiced), påslag 100% rabatt 12 months
+  ['2027-11-23', 11.45], // supplier B after the rabatt: 4.45 + 7.00 påslag
 ];
 
 /** The supplier påslag (öre/kWh before VAT) for a slot starting at this naive Stockholm-local time. */

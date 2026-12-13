@@ -274,17 +274,17 @@ describe('toSlot', () => {
   });
 
   it("follows the owner's supplier contracts, keyed on each slot's own date", () => {
-    // Supplier A (to 2026-10-31) 6.02; renewed (11-01..11-22) 7.02; supplier B from 11-23:
-    // rörliga kostnader 3.75 + 0 påslag for 12 months, then +7.00 → 10.75. A price fetched a day
-    // early keeps its own day's contract.
+    // Supplier A (to 2026-10-31) 6.02; renewed (11-01..11-22) 7.59 (invoiced); supplier B from
+    // 11-23: rörliga kostnader 4.45 (invoiced) + 0 påslag for 12 months, then +7.00 → 11.45. A price
+    // fetched a day early keeps its own day's contract.
     const at = (start: string) =>
       toSlot({ SEK_per_kWh: 1.0, time_start: start, time_end: start } as Parameters<typeof toSlot>[0]);
     const buy = (addOn: number) => Math.round((100 + addOn) * 1.25 * 100) / 100;
     expect(at('2026-10-31T23:45:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(6.02), 2);
-    expect(at('2026-11-01T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(7.02), 2);
-    expect(at('2026-11-22T23:45:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(7.02), 2);
-    expect(at('2026-11-23T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(3.75), 2);
-    expect(at('2027-11-23T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(10.75), 2);
+    expect(at('2026-11-01T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(7.59), 2);
+    expect(at('2026-11-22T23:45:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(7.59), 2);
+    expect(at('2026-11-23T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(4.45), 2);
+    expect(at('2027-11-23T00:00:00+01:00').priceIncludingTaxAndSurcharge).toBeCloseTo(buy(11.45), 2);
     expect(supplierSurchargeOre('2026-08-09T14:00:00')).toBe(6.02);
   });
 

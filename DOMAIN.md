@@ -17,11 +17,13 @@ The supplier terms change by date and are keyed on each SLOT's own date (tables 
 | Slots from | Buy add-on (before VAT) | Supplier export bonus |
 |---|---|---|
 | (start) | 6.02 | 0 |
-| 2026-11-01 | 7.02 | 0 |
-| 2026-11-23 | 3.75 | +10.00 |
-| 2027-11-23 | 10.75 | 0 |
+| 2026-11-01 | 7.59 | 0 |
+| 2026-11-23 | 4.45 | +10.00 |
+| 2027-11-23 | 11.45 | 0 |
 
-"Rörliga kostnader" are typically reset monthly, so check the add-on against your invoices. Fees
+"Rörliga kostnader" are typically reset monthly, so check the add-on against your invoices: on the
+reference deployment both suppliers' first invoices billed more than the contract quoted (6.59 vs
+6.02, 4.45 vs 3.75). Fees
 per month or year never affect dispatch. Setting `SUPPLIER_SURCHARGE_ORE` or `EXPORT_BONUS_ORE`
 replaces the corresponding table with one flat value, which is what a different contract needs.
 A **monthly-average** price contract would break the planner's buy-side arbitrage entirely; the
